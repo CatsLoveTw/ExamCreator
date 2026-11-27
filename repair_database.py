@@ -661,6 +661,123 @@ def harmonize_group_shared_context(questions: List[dict]) -> List[dict]:
 
     return questions
 
+def heal_residual_json_defects(q: dict) -> dict:
+    """
+    修復既有 JSON 內殘留的 4 類解析/後處理瑕疵：
+    1. 選填題題幹誤填入答案（劇透） ➔ 還原為 ______ 挖空
+    2. 簡答/選填/無選項題結尾出現錯亂的「正確選項為：(7)(7) / (F)(A)(C)...」 ➔ 清除並替換為正確結尾
+    3. 單選題 answer 為選項內容誤讀（如 "23" 對應選項 4 "2:3"） ➔ 反查還原為單一選項代號
+    4. 詳解外洩內部提示字眼（本系統防偽與真理原則）及選填結論自相矛盾 ➔ 淨化與標記疑義
+    """
+    q_num = str(q.get("question_number", "")).strip()
+    q_type = str(q.get("question_type", "")).strip()
+    q_text = str(q.get("question_text", "") or "")
+    opts = q.get("options", []) or []
+    det_sol = str(q.get("detailed_solution", "") or "")
+
+    # 0. 無選項題型先行扶正
+    if len(opts) == 0 and q_type in ["單選題", "多選題", "混合題"]:
+        q_type = "選填題" if re.search(r'\[\s*\d+[^\]]*\]|_{3,}|[①-⑳]', q_text) else "簡答題"
+        q["question_type"] = q_type
+
+    # 1. 修復「選填題」題幹劇透答案（題幹完全無挖空，且句尾出現與 answer 數字吻合的分數/數值）
+    if q_type == "選填題" and not re.search(r'\[\s*\d+[^\]]*\]|_{3,}|[①-⑳]', q_text):
+        ans_digits = re.sub(r'[^0-9\-]', '', str(q.get("answer", "")).strip())
+        if ans_digits:
+            m_leak = re.search(
+                r'(?:為|是|等於|=|得)\s*((?:\$?\s*\\frac\{[^}]+\}\{[^}]+\}\s*\$?|-?\d+(?:\s*/\s*\d+)?))(?=\s*[分元個度天次倍件]?(?:\s*[。？?（(]|$))',
+                q_text
+            )
+            if m_leak:
+                leaked_tok = m_leak.group(1)
+                leaked_digits = re.sub(r'[^0-9\-]', '', leaked_tok)
+                if leaked_digits == ans_digits:
+                    q["question_text"] = q_text.replace(leaked_tok, "______", 1)
+                    logging.info(f"🩹 [防劇透修復] 題號 {q_num} 已將題幹誤填之答案 '{leaked_tok}' 還原為 ______")
+
+    # 2. 清除外洩的系統內部提示句 & 試錯語氣警報
+    if det_sol:
+        det_sol = re.sub(r'(?:^|\n)[^\n]*(?:本系統的?防偽|防偽與真理原則|本系統防偽)[^\n]*', '', det_sol)
+        det_sol = re.sub(r'(?:^|\n)哎呀[！!]*\s*', '\n', det_sol)
+        if any(bad in det_sol for bad in ["算錯了", "等一下，", "重算一次"]):
+            logging.warning(f"⚠️ [詳解純淨度提示] 題號 {q_num} 內文殘留 AI 試錯口吻，建議列入單題重寫。")
+
+    # 3. 修復單選題 answer / official_answer 為無效值（例如 "23" 對應選項 4 "2:3"）
+    if q_type == "單選題" and opts:
+        opt_keys = [str(o.get("key", "")).strip().upper() for o in opts if str(o.get("key", "")).strip()]
+        cur_a = str(q.get("answer", "")).strip().upper()
+        if opt_keys and cur_a not in opt_keys:
+            repaired_key = ""
+            # 3a. 從詳解結尾找「正確選項為：(4)」
+            m_sol_k = re.search(r'正確選項為[：:\s]*\(?([A-Ga-g1-9])\)?', det_sol)
+            if m_sol_k and m_sol_k.group(1).upper() in opt_keys:
+                repaired_key = m_sol_k.group(1).upper()
+            # 3b. 從 options_analysis 找唯一標記為正確的選項
+            if not repaired_key and isinstance(q.get("options_analysis"), str):
+                hits = []
+                for ln in q["options_analysis"].splitlines():
+                    m_ln = re.match(r'^\s*[-*]?\s*\*\*\(([A-Za-z0-9])\)\*\*\s*(.+)$', ln)
+                    if m_ln and ("正確" in m_ln.group(2) and "錯誤" not in m_ln.group(2) and "不正確" not in m_ln.group(2)):
+                        if m_ln.group(1).upper() in opt_keys:
+                            hits.append(m_ln.group(1).upper())
+                if len(hits) == 1:
+                    repaired_key = hits[0]
+            # 3c. 用 "23" 反查選項 value（如 "2:3"）
+            if not repaired_key:
+                ans_norm = re.sub(r'[^A-Za-z0-9]', '', cur_a).lower()
+                val_hits = [
+                    str(o.get("key", "")).strip().upper()
+                    for o in opts
+                    if ans_norm and re.sub(r'[^A-Za-z0-9]', '', str(o.get("value", ""))).lower() == ans_norm
+                ]
+                if len(val_hits) == 1:
+                    repaired_key = val_hits[0]
+
+            if repaired_key:
+                q["answer"] = repaired_key
+                q["official_answer"] = repaired_key
+                q["derived_answer"] = repaired_key
+                q["has_answer_discrepancy"] = False
+                q["discrepancy_reason"] = ""
+                logging.info(f"🩹 [單選答案校正] 題號 {q_num} 無效答案 '{cur_a}' 已反查修正為選項 '{repaired_key}'")
+
+    # 4. 修復「簡答/選填/無選項題」結尾出現錯亂的「正確選項為：(7)(7) / (F)(A)(C)...」
+    if q_type in ["簡答題", "選填題", "繪圖作圖題"] or len(opts) == 0:
+        bogus_tail_pat = r'\n*\*\*綜上所述[，,]\s*本題[^\n]*正確選項為：([^\n*]+)\*\*'
+        m_bogus = re.search(bogus_tail_pat, det_sol)
+        if m_bogus:
+            det_sol = re.sub(bogus_tail_pat, '', det_sol).strip()
+            ans_val = str(q.get("answer", "")).strip()
+            if re.match(r'^FAC[0-9]+$', ans_val):
+                der = str(q.get("derived_answer", "")).strip()
+                ans_val = der if (der and not re.match(r'^FAC[0-9]+$', der)) else ""
+                q["answer"] = ans_val
+            if ans_val:
+                if q_type == "選填題" and "," in ans_val:
+                    det_sol += f"\n\n**綜上所述，本題選填題各畫卡格答案為：{ans_val}**"
+                else:
+                    disp = f"${ans_val}$" if any(c in ans_val for c in ["\\", "^", "_"]) and not ans_val.startswith("$") else ans_val
+                    det_sol += f"\n\n**綜上所述，本題正確答案為：** {disp}"
+            logging.info(f"🩹 [結尾錯亂修復] 題號 {q_num} ({q_type}) 已清除錯誤的選擇題結尾標籤")
+
+    # 5. 修復選填題 derived_answer 與結尾畫卡答案矛盾（如算出 17 卻印 2,8）
+    if q_type == "選填題" and q.get("derived_answer") and q.get("official_answer"):
+        der_raw = str(q["derived_answer"]).strip()
+        off_raw = str(q["official_answer"]).strip()
+        der_n = re.sub(r'[\s,()（）$]', '', der_raw).lower()
+        off_n = re.sub(r'[\s,()（）$]', '', off_raw).lower()
+        if der_n and off_n and der_n != off_n:
+            q["has_answer_discrepancy"] = True
+            q["discrepancy_reason"] = f"學理推導答案為【{der_raw}】，與原卷標示【{off_raw}】不一致（疑為解答卷錯位或印刷瑕疵）。"
+            det_sol = re.sub(
+                r'\n*\*\*綜上所述[，,]\s*本題選填題各畫卡格答案為：[^\n]+\*\*',
+                f"\n\n**綜上所述，本題學理推導之選填答案為：{der_raw}（官方原始紀錄為：{off_raw}，詳見疑義說明）**",
+                det_sol
+            )
+
+    q["detailed_solution"] = det_sol.strip()
+    return q
+
 def heal_question_types(questions: List[dict]) -> List[dict]:
     """
     全能題型自癒修正器：
@@ -1276,6 +1393,7 @@ def reconcile_and_merge_database_pair(db_path: str, partial_path: str, raw_path:
                     q[k] = clean_latex_corruptions(q[k])
                     q[k] = sanitize_latex_syntax(q[k])
         heal_corrupted_english_and_prose(q, expected_subject)
+        heal_residual_json_defects(q)
 
     # 🚨 所有文字清洗完成後才執行題組 shared_context 歸一化，保證 100% 字元一致
     merged_list = harmonize_group_shared_context(merged_list)
@@ -1717,7 +1835,8 @@ def run_database_repair_suite():
                         q[k] = clean_latex_corruptions(q[k])
                         q[k] = sanitize_latex_syntax(q[k])
             heal_corrupted_english_and_prose(q, clean_sub)
-                    
+            heal_residual_json_defects(q)
+
         # 🚨 2. 在所有清洗與還原完成後，統一全卷題組的 shared_context，保證字元 100% 一致
         merged_list = harmonize_group_shared_context(merged_list)
 

@@ -241,10 +241,10 @@ def clean_ocr_answer_format(ans_str: str) -> str:
     if opt_prefix_match and any(c.isalpha() for c in opt_prefix_match.group(1)):
         return opt_prefix_match.group(1).upper()
 
-    # 一般答案：清除中文字元，但完整保留英數、逗號、負號、分數線 / 與小數點 .
+    # 一般答案：清除中文字元，保留英數、逗號、負號、分數線 /、小數點 . 與比例冒號 :
     cleaned = re.sub(r'[\u4e00-\u9fa5]+', '', ans_str)
-    cleaned = re.sub(r'[^\w,\-±/.]', '', cleaned)
-    return cleaned.strip(",()")
+    cleaned = re.sub(r'[^\w,\-±/.:]', '', cleaned)
+    return cleaned.strip(",():")
 
 def evaluate_solution_quality(q_obj: dict) -> int:
     """
@@ -803,13 +803,34 @@ def pre_validate_format(q_data: dict, sol_data: dict):
                 unique_keys = sorted(list(dict.fromkeys(converted)))
                 q_data["answer"] = unique_keys[0] if q_type == "單選題" else "".join(unique_keys)
 
-        # 情況 C：清理括號與自然語言贅字（例如將 "(3)(5) [即 (C)(E)]" 洗成純淨的 "35" 或 "CE"）
+        # 情況 C：先精確驗證是否為合法選項 key；若單選題誤填選項內容（如 "2:3" 或 "23"），反查對應選項 key
         else:
-            valid_chars = re.findall(r'[A-Za-z0-9]', ans_str)
-            filtered = [c.upper() for c in valid_chars if c.upper() in opt_keys]
-            if filtered:
-                unique_keys = sorted(list(dict.fromkeys(filtered)))
-                q_data["answer"] = unique_keys[0] if q_type == "單選題" else "".join(unique_keys)
+            upper_ans = ans_str.upper()
+            upper_keys = [k.upper() for k in opt_keys]
+            if upper_ans in upper_keys:
+                q_data["answer"] = upper_ans
+            elif q_type == "單選題":
+                ans_norm = re.sub(r'[^A-Za-z0-9]', '', ans_str).lower()
+                matched_by_val = [
+                    str(o.get("key", "")).strip().upper()
+                    for o in opts
+                    if ans_norm and re.sub(r'[^A-Za-z0-9]', '', str(o.get("value", ""))).lower() == ans_norm
+                ]
+                if len(matched_by_val) == 1:
+                    q_data["answer"] = matched_by_val[0]
+                else:
+                    isolated = re.findall(r'(?<![A-Za-z0-9])([A-Za-z0-9])(?![A-Za-z0-9])', ans_str)
+                    filtered = [c.upper() for c in isolated if c.upper() in upper_keys]
+                    if len(filtered) == 1:
+                        q_data["answer"] = filtered[0]
+            else:
+                isolated = re.findall(r'(?<![A-Za-z0-9])([A-Za-z0-9])(?![A-Za-z0-9])', ans_str)
+                filtered = [c.upper() for c in isolated if c.upper() in upper_keys]
+                if not filtered and all(c.upper() in upper_keys for c in re.findall(r'[A-Za-z0-9]', ans_str)):
+                    filtered = [c.upper() for c in re.findall(r'[A-Za-z0-9]', ans_str)]
+                if filtered:
+                    unique_keys = sorted(list(dict.fromkeys(filtered)))
+                    q_data["answer"] = "".join(unique_keys)
 
     # 0. 🚨 選項矩陣自動包裹防護：若選項內容含有矩陣指令但未包裹 $，強制包裹為 $...$
     for opt in q_data.get("options", []):
@@ -1088,6 +1109,10 @@ PROMPT_STAGE_2_MAIN = """
     - 💡 **【互動式補教名師講授風格（剛性要求）】**：
       * **字裡行間必須極具互動性、啟發性與對話感！** 想像你正在全台灣最大大考衝刺班的黑板前，眼神熱切地為台下的高三學子指點迷津。
       * 鼓勵多使用例如『同學們，我們仔細觀察這裡！』、『這時候我們不妨做一個大膽的輔助線...』『有沒有發現這個關鍵訊息？它其實在暗示我們...』等溫暖、親切且生動活潑的口吻。
+    - 🚨 **【成稿純淨度鐵律（嚴禁草稿試錯與系統字眼外洩）】**：
+      * `detailed_solution` 必須是推導驗證完畢後的**最終定稿板書**。
+      * **【絕對禁止】** 輸出任何驗算過程中的自我糾結、試錯或驚嘆草稿（如：「哎呀！」、「等一下，算錯了」、「重算一次得到…」）。所有自我驗算只能留在內部思考，定稿只能留下乾淨正確的推導步驟！
+      * **【絕對禁止】** 提及任何系統內部規則或字眼（如：「根據本系統的防偽與真理原則」、「系統偵測到」等）。
     - 💡 **【圖文完美咬合與自然視覺化（多圖啟發）】**：
       * **【按需自然多圖】**：理科（數學/物理/化學/地科）教學的核心在於「將抽象概念具象化」。若題目涉及幾何輔助線、函數圖形交點、物理受力分析 (Free-body Diagram)、光路圖、波形圖或反應過程，**強烈鼓勵您為不同的解法或關鍵步驟，自然地繪製專屬圖解**（例如：`圖 1` 呈現標準解法的幾何構造，`圖 2` 呈現另解的座標化點位，`圖 3` 呈現極值觀察）。
       * **【適度原則（拒絕強湊）】**：若本題屬於純代數計算、純文字概念辨析或文意理解，則無需硬湊圖片。圖解應「精準服務於原理理解，質量重於數量」。
@@ -1285,6 +1310,9 @@ PROMPT_STAGE_3_VALIDATOR = """
     - 嚴格排查是否出現非台灣法律術語或大陸法系污染（如「民法典、公安局、人民法院」等）？若有任何一處，**【必須】判定 is_valid = false**，並在批判中嚴厲喝斥退回！
 5. **多選題選項證偽深度審查**：
     - 檢查詳解是否對每一個錯誤選項都給出了實質的證偽理由？若只是空泛宣稱「此選項不正確」而未解釋原因，判定 `is_valid = false`！
+6. **成稿純淨度與前後一致審查（絕對退件紅線）**：
+    - 若 `detailed_solution` 夾雜 AI 試錯草稿自言自語（如「哎呀」、「等一下」、「算錯了」、「重算一次」），或外洩系統指令詞彙（如「本系統的防偽」、「真理原則」），**【必須】判定 `is_valid = false`** 要求重寫乾淨定稿！
+    - 若內文推導出的數值（例如算出 `17`）與 `derived_answer` 或最終結論明顯自相矛盾，**【必須】判定 `is_valid = false`**！
 
 🚨【審查教授特別注意：容忍 OCR 解答錯位】🚨
 大考中心官方答案有時會因雙欄排版或橫排導致本系統的 OCR 抓錯格子（例如將第 22 題看錯行）。
@@ -4819,7 +4847,17 @@ class ExamParser:
         opts_str = "\n".join([f"- ({o.get('key')}) {o.get('value')}" for o in opts if o.get('key')]) or "無"
         q_type = str(q_data.get('question_type', ''))
         
-        # 準備審查內容
+        # 🚨 選填題漏挖空／劇透答案緊急檢測
+        missing_blank_alert = ""
+        attach_full_page = False
+        if q_type == "選填題" and not re.search(r'\[\s*\d+[^\]]*\]|_{3,}|[①-⑳]', q_text):
+            attach_full_page = True
+            missing_blank_alert = (
+                "\n        6. 🚨【選填題挖空緊急還原】：本題為「選填題」，但題幹中目前完全缺少 `[ 題號 ]` 或 `______` 等畫卡格標記！"
+                "極可能是初掃時把答案數值直接填進題幹了（例如把 `[ 13 ]/[ 14 ][ 15 ]` 寫成 `5/27`）！"
+                "請務必對照隨附的原卷整頁影像，將被誤填進題幹的解答數字還原回 `[ 題號 ]` 或 `______` 挖空格式，並將 `has_issue` 設為 true！"
+            )
+
         audit_prompt = f"""
         你是一位極其嚴謹的【試卷文字、公式與附圖出廠檢驗教授】。
         請對以下這道剛從試卷與 MinerU 提取的題目進行【一審出廠品質把關】（極低 Token 快速初審）：
@@ -4837,7 +4875,7 @@ class ExamParser:
         2. **OCR 錯別字排查**：是否有形近字錯讀（如「質子」讀成「質手」、「氧化」讀成「氧北」）或語句斷頭不通順？
         3. **選項完整度**：若是選擇題，選項內容是否被切斷？若是選填題或非選擇題，`corrected_options` 強制維持空列表 `[]`！
         4. **附圖完整度**：檢視隨附的裁切圖片，圖形重要特徵（坐標軸文字、圖形標籤如「圖3」、箭頭）是否被邊緣切斷？若是，將 `needs_recrop` 設為 true 並給出更寬裕的 `adjusted_bboxes`！
-        5. **🚨 絕對嚴禁劇透答案**：題幹的挖空（如 `[ 15-1 ]`）絕對禁止填入解答數值！
+        5. **🚨 絕對嚴禁劇透答案**：題幹的挖空（如 `[ 15-1 ]`）絕對禁止填入解答數值！{missing_blank_alert}
 
         若完全無瑕疵，請將 `has_issue` 設為 false，`issue_category` 設為 'CLEAN'。
         若有瑕疵，請具體指出原因，並在 `corrected_question_text` 輸出修復後的純淨文字！
@@ -4845,7 +4883,6 @@ class ExamParser:
 
         audit_contents = [audit_prompt]
         
-        # 附上已裁切的題目附圖供比對
         opened_imgs = []
         for p in q_data.get('image_paths', []):
             if os.path.exists(p):
@@ -4853,6 +4890,14 @@ class ExamParser:
                     im = Image.open(p)
                     opened_imgs.append(im)
                     audit_contents.append(im)
+                except Exception: pass
+        if attach_full_page:
+            fp_img = q_data.get('full_page_image_path', '')
+            if fp_img and os.path.exists(fp_img):
+                try:
+                    im_fp = Image.open(fp_img)
+                    opened_imgs.append(im_fp)
+                    audit_contents.append(im_fp)
                 except Exception: pass
 
         try:
@@ -5614,6 +5659,10 @@ class ExamParser:
                 logging.info(f"🔄 [題型自癒修正] 題號 {q_num} 帶有 {len(opts)} 個選項，已自動從 '{q_type}' 扶正為 '{new_type}'！")
                 q["question_type"] = new_type
                 q_type = new_type
+            elif len(opts) == 0 and q_type in ["單選題", "多選題", "混合題"]:
+                q["question_type"] = "選填題" if re.search(r'\[\s*\d+[^\]]*\]|_{3,}|[①-⑳]', str(q.get("question_text", ""))) else "簡答題"
+                q_type = q["question_type"]
+                logging.info(f"🔄 [無選項題型扶正] 題號 {q_num} 無實體選項，已自動修正為 '{q_type}'！")
             elif q_type in ["選填題", "簡答題", "繪圖作圖題"]:
                 # 只有真正無選項的非選題，才清空可能被誤抓的 options
                 q["options"] = []
@@ -6368,9 +6417,9 @@ class ExamParser:
                     5-2. **【選填題挖空規則（🚨 嚴禁劇透答案與回填）】**：
                        - 大考選填題常使用圓圈數字（如 ⑨、⑩ 或 ⑮-①、⑮-②、⑮-③）代表畫卡格。請統一精確轉換為 `[ 9 ]`、`[ 10 ]` 或 `[ 15-1 ][ 15-2 ][ 15-3 ]` 等挖空格式。
                        - 🚨🚨【絕對嚴禁將答案數字填入題幹空格中】🚨🚨：
-                         * 題幹是給學生作答的，**絕對不可直接把答案填進去！**
-                         * 例如：題目印 $\\sqrt{{ ⑮-① ⑮-② ⑮-③ }}$，答案為 4,4,2，題幹【必須】寫成 `\\sqrt{{ [ 15-1 ][ 15-2 ][ 15-3 ] }}`，【絕對嚴禁】寫成 `\\sqrt{{442}}`！
-                         * 如果題目根號或分數線內含有畫卡格，必須完整保留根號與空格結構，絕對不可以因為知道答案就直接替換！
+                         * 題幹是給學生作答的，**絕對不可將官方答案代入填空**！
+                         * 例如：題目印 $\\sqrt{{ ⑮-① ⑮-② ⑮-③ }}$（答案 4,4,2），題幹【必須】寫成 `\\sqrt{{ [ 15-1 ][ 15-2 ][ 15-3 ] }}`，【絕對嚴禁】寫成 `\\sqrt{{442}}`！
+                         * 又例如：題目印分數格 $\\frac{{⑬}}{{⑭⑮}}$ 分（答案 5,2,7），題幹【必須】寫成 `\\frac{{[ 13 ]}}{{[ 14 ][ 15 ]}} 分`，【絕對嚴禁】寫成 `5/27 分`！
                     🚨【矩陣 LaTeX 剛性規範】：試卷中的方陣或矩陣，必須使用標準 LaTeX 的 `\\begin{{bmatrix}} ... \\end{{bmatrix}}` 表示，元素間用 `&`，行間用 `\\\\`，且務必包裹在 `$...$` 中！絕對禁止用純文字中括號 `[1 2][-1]` 代替矩陣！
                     🚨【警告】：有時候圓圈數字旁邊**真的有根號或其他數學運算符號**（例如根號內有畫卡格），請務必精準轉換為例如 `[ 9 ]`、`\\sqrt{{ [ 10 ] }}` 等結構！絕對不可以把真正的根號吃掉，也絕對禁止擅自把 ⑨ 和 ⑩ 強行合併成 `[ 9-10 ]`！請忠實反映圖片上的數學結構。
                     6. **表格強制轉換**：若題目中包含數據表格（如：表1、表2），請【務必】將表格內容完整轉換為 Markdown Table 格式，並嵌入到 `question_text` 中相應的位置。絕對不可省略表格內容！
@@ -8097,17 +8146,29 @@ class ExamParser:
                             
                             # 🚨 [大防禦機制修補]：只有在「有官方解答」的情況下才進行學術衝突攔截
                             if q_data.get('has_official_answer', True):
+                                opt_keys_set = {str(o.get("key", "")).strip().upper() for o in (q_data.get("options") or []) if o.get("key")}
                                 has_conflict = False
-                                if q_data.get("question_type") == "單選題" and (not derived_clean or len(derived_clean) != 1):
-                                    has_conflict = True
+                                if q_data.get("question_type") == "單選題":
+                                    if (not derived_clean or len(derived_clean) != 1) or (opt_keys_set and official_clean not in opt_keys_set):
+                                        has_conflict = True
                                 elif derived_clean != official_clean:
                                     has_conflict = True
                                     
                                 if has_conflict and official_clean:
-                                    # 發現嚴重衝突！標記此題存在學術不對位，以便後續強制觸發學術仲裁
                                     valid_batch[idx]["_discrepancy_detected"] = True
                                     valid_batch[idx]["_derived_ans"] = derived_ans if derived_ans else "（未順利推導出唯一正確選項）"
                                     logging.warning(f"⚖️ [不一致預警] 題號 {q_data['question_number']}：AI 實質推導出 '{derived_ans}'，但官方紀錄為 '{official_ans}'。已標記進行強制仲裁！")
+
+                        elif q_data.get("question_type") in ["選填題", "簡答題"] and q_data.get('has_official_answer', True):
+                            off_raw = str(q_data.get('answer', '')).strip()
+                            der_raw = str(sol.get('derived_answer', '')).strip()
+                            if off_raw and der_raw and not any(k in off_raw for k in ["無答案", "全體給分", "送分", "見評分", "證明"]):
+                                off_norm = re.sub(r'[\s,()（）$]', '', off_raw).lower()
+                                der_norm = re.sub(r'[\s,()（）$]', '', der_raw).lower()
+                                if off_norm and der_norm and off_norm != der_norm:
+                                    valid_batch[idx]["_discrepancy_detected"] = True
+                                    valid_batch[idx]["_derived_ans"] = der_raw
+                                    logging.warning(f"⚖️ [非選/選填不一致預警] 題號 {q_data['question_number']}：AI 推導 '{der_raw}' 與官方 '{off_raw}' 不符，啟動重掃校驗！")
 
                         # 呼叫預校驗器進行格式與類型清洗
                         pre_validate_format(q_data, sol)
