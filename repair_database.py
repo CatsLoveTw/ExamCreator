@@ -280,6 +280,13 @@ def fuse_duplicate_question_solutions(q_base: dict, q_incoming: dict) -> dict:
     s_techs = secondary.get("techniques_used", []) or []
     primary["techniques_used"] = list(dict.fromkeys([t for t in p_techs + s_techs if t]))
 
+    for idx_field in ["search_keywords", "scenario_themes", "visual_elements", "colloquial_aliases"]:
+        p_vals = primary.get(idx_field, []) or []
+        s_vals = secondary.get(idx_field, []) or []
+        merged_vals = [str(v).strip() for v in (p_vals + s_vals) if str(v).strip()]
+        if merged_vals or (idx_field in primary) or (idx_field in secondary):
+            primary[idx_field] = list(dict.fromkeys(merged_vals))
+
     return primary
 
 def find_actual_pdf(db_path: str, candidate_pdf_path: str = "") -> str:
@@ -488,6 +495,12 @@ def heal_corrupted_english_and_prose(q: dict, subject_hint: str = "") -> dict:
         for opt in q["options"]:
             if isinstance(opt, dict) and isinstance(opt.get("value"), str):
                 opt["value"] = fix_text(opt["value"])
+
+    for idx_field in ["search_keywords", "scenario_themes", "visual_elements", "colloquial_aliases"]:
+        if isinstance(q.get(idx_field), list):
+            q[idx_field] = list(dict.fromkeys(
+                fix_text(str(item).strip()) for item in q[idx_field] if str(item).strip()
+            ))
 
     return q
 

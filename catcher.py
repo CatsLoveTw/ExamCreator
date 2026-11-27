@@ -343,12 +343,16 @@ def deduplicate_questions(questions: list) -> list:
                             
                 higher_q["detailed_solution"] = h_sol
                 
-                # 圖片與考點聯集
+                # 圖片、考點與語意索引欄位聯集
                 if lower_q.get("image_paths"):
                     higher_q["image_paths"] = list(dict.fromkeys(higher_q.get("image_paths", []) + lower_q["image_paths"]))
                     higher_q["has_image"] = len(higher_q["image_paths"]) > 0
                 if lower_q.get("techniques_used"):
                     higher_q["techniques_used"] = list(dict.fromkeys(higher_q.get("techniques_used", []) + lower_q["techniques_used"]))
+                for idx_field in ["search_keywords", "scenario_themes", "visual_elements", "colloquial_aliases"]:
+                    merged_vals = (higher_q.get(idx_field) or []) + (lower_q.get(idx_field) or [])
+                    if merged_vals:
+                        higher_q[idx_field] = list(dict.fromkeys(str(v).strip() for v in merged_vals if str(v).strip()))
                     
                 existing.clear()
                 existing.update(higher_q)
@@ -1277,6 +1281,27 @@ PROMPT_STAGE_2_MAIN = """
         - 🚫 列表中的任何一項，其開頭絕對不可以遺漏 `必修_` 或 `選修_` 前綴。
     - ⚠️【當前學科現有可用解題技巧清單】：
         {technique}
+
+【七、AI 檢索關鍵字與語意索引生成規範（新版擴充欄位，必選填寫）】
+為了讓學生用「白話口語」或「跨領域情境＋學科工具（例如：月亮、三角函數）」搜尋時能精準命中本題，你【必須】為每一道試題額外生成以下 4 個 JSON 欄位：
+1. **search_keywords** (字串陣列，建議 8~15 個)：
+   - 必須同時包含【情境具體物件/意象】與【數學/學科核心方法】，並主動補齊「同義詞與關聯詞」。
+   - 若題目講潮汐或月圓週期，不可只寫「月相」，務必同時列出如 `["月亮", "月球", "月相", "滿月", "盈虧", "潮汐", "三角函數", "正弦函數", "sin", "週期", "振幅"]`。
+   - 若題目為歷史/國文/自然，也須同時列出朝代/人名/文本意象與核心考點名詞。
+2. **scenario_themes** (字串陣列，建議 2~5 個)：
+   - 標註本題的跨領域應用場景或生活包裝主題（如 `["天文觀測", "自然週期模型", "生活情境應用"]`、`["商業定價與折舊", "機率決策"]`、`["生物演替", "圖表數據判讀"]`）。
+3. **visual_elements** (字串陣列，無圖表或純代數可填 `[]`)：
+   - 描述題目或詳解中包含的幾何圖形、函數曲線、物理裝置或統計圖表特徵（如 `["正弦波函數圖形", "圓內接四邊形", "函數對稱中心", "直角坐標系"]`）。
+4. **colloquial_aliases** (字串陣列，建議 2~4 個)：
+   - 模擬高中生在忘記專有名詞時，會用來搜尋這題的「白話問法」或「解題直覺」（如 `["用三角函數算月亮圓缺變化", "已知波峰波谷求sin振幅與週期", "看到圓外一點切線求影長"]`）。
+
+標準輸出參考範例：
+{{
+  "search_keywords": ["月亮", "月球", "月相", "滿月", "盈虧", "潮汐", "三角函數", "正弦函數", "sin", "週期", "振幅"],
+  "scenario_themes": ["天文觀測", "自然週期模型", "生活情境應用"],
+  "visual_elements": ["正弦波函數圖形", "週期曲線"],
+  "colloquial_aliases": ["用三角函數算月亮圓缺變化", "求三角函數最大值與週期"]
+}}
     
 {math_scope_instruction}
 {subject_specific_instruction}
@@ -1497,6 +1522,10 @@ class QuestionSolution(BaseModel):
     )
     topic_category: str = Field(default="", description="本題最核心的第一主要知識點（作為主索引，取自 topic_categories[0]）。")
     techniques_used: List[str] = Field(description="使用的解題技巧列表。")
+    search_keywords: List[str] = Field(default=[], description="【AI 檢索關鍵字】：8~15 個同時涵蓋情境物件/意象、同義詞與學科核心方法的關鍵字陣列。")
+    scenario_themes: List[str] = Field(default=[], description="【生活/跨領域應用場景】：2~5 個跨領域情境或生活包裝主題標籤。")
+    visual_elements: List[str] = Field(default=[], description="【視覺/圖形元素】：題目或詳解中包含的幾何圖形、函數曲線、物理裝置或統計圖表特徵，無則填 []。")
+    colloquial_aliases: List[str] = Field(default=[], description="【白話搜尋別名】：2~4 個模擬高中生忘記專有名詞時的白話問法或解題直覺。")
 
 # === 第三階段：審查糾錯層 (Temperature = 0.0) ===
 class SolutionValidator(BaseModel):
@@ -1536,6 +1565,10 @@ class MockQuestionExplanation(BaseModel):
     solution_image_bboxes: List[List[int]] = Field(default=[], description="詳解中所有附圖的 Bounding Box 列表 [[ymin, xmin, ymax, xmax]]，坐標規格化至 0 到 1000。若無實體附圖則為 []。")
     topic_category: str = Field(default="", description="根據出處與目標標準化之學科知識點，格式必須為 '必修/選修_大單元_次單元_觀念'")
     techniques_used: List[str] = Field(default=[], description="本題使用的解題技巧列表，格式如 ['必修_數據分析_最適直線斜率公式']")
+    search_keywords: List[str] = Field(default=[], description="【AI 檢索關鍵字】：8~15 個同時涵蓋情境物件/意象、同義詞與學科核心方法的關鍵字陣列。")
+    scenario_themes: List[str] = Field(default=[], description="【生活/跨領域應用場景】：2~5 個情境或主題標籤。")
+    visual_elements: List[str] = Field(default=[], description="【視覺/圖形元素】：題目或詳解中的圖形/曲線/裝置特徵，無則填 []。")
+    colloquial_aliases: List[str] = Field(default=[], description="【白話搜尋別名】：2~4 個學生常見白話問法或解題直覺。")
 
 class MockExplanationPageExtraction(BaseModel):
     items: List[MockQuestionExplanation] = Field(description="本頁詳解卷中包含的所有題目詳細解析條目列表。")
@@ -2930,6 +2963,10 @@ class GeminiFreeTierManager:
                         difficulty_reason: str = Field(description="難度理由")
                         topic_category: str = Field(description="題型分類")
                         techniques_used: List[str] = Field(description="使用的解題技巧列表")
+                        search_keywords: List[str] = Field(default=[], description="8~15個含情境物件、同義詞與核心方法的檢索關鍵字")
+                        scenario_themes: List[str] = Field(default=[], description="2~5個生活/跨領域應用場景標籤")
+                        visual_elements: List[str] = Field(default=[], description="圖表或幾何視覺元素，無則填[]")
+                        colloquial_aliases: List[str] = Field(default=[], description="2~4個高中生白話搜尋問法")
 
                     class Step2Batch(BaseModel):
                         pedagogies: List[Step2Pedagogy]
@@ -2938,7 +2975,8 @@ class GeminiFreeTierManager:
                     step2_prompt = (
                         f"原題資訊如下：\n{combined_prompt}\n\n"
                         f"我們先前已推導出的標準解法與選項分析如下：\n{step1_context}\n\n"
-                        "【第二階段任務】：請基於上述標準解法，為本題擴展『多元另解（另解一、另解二、速解）』，並條列『核心概念複習』、『易錯陷阱』與『題型技巧分類』。"
+                        "【第二階段任務】：請基於上述標準解法，為本題擴展『多元另解（另解一、另解二、速解）』，條列『核心概念複習』、『易錯陷阱』與『題型技巧分類』，"
+                        "並必選填寫『search_keywords』(8~15個)、『scenario_themes』(2~5個)、『visual_elements』(無則[])、『colloquial_aliases』(2~4個白話問法)。"
                     )
                     res_step2, err2 = self._call_openai_compatible_raw(client, base_url, key, model, step2_prompt, Step2Batch, temperature)
                     pedagogies_list = res_step2.get("pedagogies") if isinstance(res_step2, dict) else None
@@ -2971,7 +3009,11 @@ class GeminiFreeTierManager:
                             "difficulty_reason": s2.get("difficulty_reason", "綜合考題"),
                             "topic_category": s2.get("topic_category", "必修_綜合主題"),
                             "topic_categories": [s2.get("topic_category", "必修_綜合主題")],
-                            "techniques_used": s2.get("techniques_used", ["必修_解題方法"])
+                            "techniques_used": s2.get("techniques_used", ["必修_解題方法"]),
+                            "search_keywords": s2.get("search_keywords", []),
+                            "scenario_themes": s2.get("scenario_themes", []),
+                            "visual_elements": s2.get("visual_elements", []),
+                            "colloquial_aliases": s2.get("colloquial_aliases", [])
                         })
 
                     logging.info(f"🎉 [{name}] 雙階段拆解流水線成功產出 {len(merged_solutions)} 題出版級完整詳解！")
@@ -4763,6 +4805,11 @@ class ExamParser:
                - 格式必須嚴格為：`必修/選修_大單元_次單元_具體考點`（例如：'必修_閱讀理解_文本細節比對'、'必修_文言文閱讀_延伸反思'）。
                - 🚫【絕對禁止】在單元前重複加上科目名稱（例如絕對不可寫 '必修_國文_...' 或 '必修_國語文_...'）！
                - 🚫【絕對禁止】使用未標準化的別名（嚴禁出現 '國語文' 字眼）！
+            8. **AI 檢索關鍵字與語意索引（必選填寫）**：
+               - `search_keywords`：8~15 個兼顧情境物件/意象、同義詞與學科核心方法的關鍵字（例：["月亮", "潮汐", "三角函數", "sin", "週期"]）。
+               - `scenario_themes`：2~5 個應用場景或生活主題（例：["天文觀測", "圖表數據判讀"]）。
+               - `visual_elements`：幾何圖形、函數曲線或圖表特徵（無圖表填 `[]`）。
+               - `colloquial_aliases`：2~4 個高中生白話搜尋問法（例：["用三角函數算月亮圓缺變化"]）。
             """
 
             try:
@@ -7796,6 +7843,9 @@ class ExamParser:
                     q["topic_category"] = t_cat
                     q["topic_categories"] = [t_cat]
                     q["techniques_used"] = matched_exp.get("techniques_used", ["必修_解題方法_綜合理論推導"])
+                    for idx_field in ["search_keywords", "scenario_themes", "visual_elements", "colloquial_aliases"]:
+                        raw_vals = matched_exp.get(idx_field, [])
+                        q[idx_field] = list(dict.fromkeys(str(v).strip() for v in raw_vals if str(v).strip())) if isinstance(raw_vals, list) else []
                     
                     # 6. 標準答案對齊：若原本 answer 缺失，補齊為詳解本答案
                     official_clean = clean_ocr_answer_format(matched_exp.get("answer", ""))
@@ -8615,6 +8665,18 @@ class ExamParser:
                             else:
                                 q_data["topic_category"] = "必修_綜合主題"
                                 q_data["topic_categories"] = ["必修_綜合主題"]
+
+                            # 清洗與去重 4 個 AI 語意檢索欄位
+                            for idx_field in ["search_keywords", "scenario_themes", "visual_elements", "colloquial_aliases"]:
+                                raw_vals = q_data.get(idx_field, [])
+                                if isinstance(raw_vals, str):
+                                    raw_vals = [x.strip() for x in re.split(r'[,，、\n]+', raw_vals) if x.strip()]
+                                q_data[idx_field] = list(dict.fromkeys(s2t(str(v).strip()) for v in raw_vals if str(v).strip())) if isinstance(raw_vals, list) else []
+                            if not q_data["search_keywords"]:
+                                fallback_kw = [q_data.get("sub_subject", subject)]
+                                for cat_s in q_data.get("topic_categories", []):
+                                    fallback_kw.extend([p for p in str(cat_s).split("_") if p and p not in ("必修", "選修")])
+                                q_data["search_keywords"] = list(dict.fromkeys(k for k in fallback_kw if k))
 
                             with queue_lock:
                                 if '_cropped_pil_images' in q_data:
