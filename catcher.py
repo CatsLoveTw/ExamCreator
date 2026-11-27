@@ -26,18 +26,15 @@ except ImportError:
 
 import queue
 import uuid
+import hashlib
+import unicodedata
 import datetime
 import signal
 import httpx
 
 def handle_system_shutdown(signum, frame):
     logging.critical("🛑 [系統緊急訊號] 收到終止訊號 (SIGTERM/SIGINT)！正在強制將記憶體進度刷新至硬碟...")
-    # 可以在此處將全域已完成題目進行緊急寫檔
     sys.exit(0)
-
-# 註冊監聽器
-signal.signal(signal.SIGTERM, handle_system_shutdown)
-signal.signal(signal.SIGINT, handle_system_shutdown)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -46,12 +43,56 @@ MAX_EXECUTION_TIME_SECONDS = 4.4 * 3600  # 5 小時安全時間上限，保證�
 
 import gc
 
-# 🚨 並發資源安全鎖
+# 🚨 並發資源安全鎖與解答更正快取
 GLOBAL_ERRATA_LOCK = threading.Lock()
 GLOBAL_ERRATA_MAP = {}  # {(subject, q_num): corrected_answer}
+ERRATA_CACHE_FILE = "errata_cache.json"
 MATPLOTLIB_RENDER_LOCK = threading.Lock()  # 繪圖記憶體狀態保護鎖
 PYMUPDF_LOCK = threading.Lock()            # PyMuPDF 底層 C 記憶體指標保護鎖
 MINERU_SUBPROCESS_LOCK = threading.Lock()  # 🚨 嚴禁多個 magic-pdf 同時啟動，防止 16GB RAM 瞬間 OOM 爆掉
+
+def get_errata_file_fingerprint(file_path: str) -> str:
+    """計算勘誤 PDF 的唯一指紋（相對路徑 + 檔案大小 + MD5）"""
+    h = hashlib.md5()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    rel_p = os.path.relpath(file_path, ".").replace("\\", "/")
+    return f"{rel_p}|{os.path.getsize(file_path)}|{h.hexdigest()}"
+
+def load_errata_cache() -> dict:
+    """啟動時從硬碟載入已解析的更正通知與檔案清單，避免重複耗費 API"""
+    cache = {"processed_files": {}, "errata_entries": {}}
+    if os.path.exists(ERRATA_CACHE_FILE):
+        try:
+            with open(ERRATA_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                cache["processed_files"] = data.get("processed_files", {})
+                cache["errata_entries"] = data.get("errata_entries", {})
+                with GLOBAL_ERRATA_LOCK:
+                    for key_str, ans_val in cache["errata_entries"].items():
+                        if "||" in key_str:
+                            sub, qn = key_str.split("||", 1)
+                            GLOBAL_ERRATA_MAP[(sub, qn)] = ans_val
+                logging.info(
+                    f"📂 [解答更正快取] 已載入 {len(cache['processed_files'])} 份已處理勘誤檔、"
+                    f"共 {len(cache['errata_entries'])} 筆更正紀錄（將自動跳過重複解析）。"
+                )
+        except Exception as e:
+            logging.warning(f"⚠️ 讀取 {ERRATA_CACHE_FILE} 失敗: {e}")
+    return cache
+
+def save_errata_cache(cache: dict):
+    """將已載入的勘誤檔指紋與 GLOBAL_ERRATA_MAP 持久化至硬碟"""
+    with GLOBAL_ERRATA_LOCK:
+        entries = {f"{sub}||{qn}": val for (sub, qn), val in GLOBAL_ERRATA_MAP.items()}
+    cache["errata_entries"] = entries
+    try:
+        with open(ERRATA_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.warning(f"⚠️ 寫入 {ERRATA_CACHE_FILE} 失敗: {e}")
 
 def get_errata_answer(subject: str, qn: str) -> Optional[str]:
     with GLOBAL_ERRATA_LOCK:
@@ -318,6 +359,160 @@ def deduplicate_questions(questions: list) -> list:
             
     return deduped
 
+def harmonize_group_shared_context(questions: list) -> list:
+    """
+    題組 shared_context 全卷統一歸一化引擎：
+    確保同一題組（無論依明確題號區間、子題前綴或內文相似度聚類）在清洗後擁有 100% 字元一致的 shared_context。
+    """
+    if not questions:
+        return questions
+    from difflib import SequenceMatcher
+
+    def norm_sc_whitespace(text: str) -> str:
+        if not isinstance(text, str):
+            return ""
+        t = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+        lines = [re.sub(r'[ \t]+$', '', ln) for ln in t.split("\n")]
+        t = "\n".join(lines)
+        return re.sub(r'\n{3,}', '\n\n', t)
+
+    def strip_group_header_for_cmp(text: str) -> str:
+        t = unicodedata.normalize("NFKC", norm_sc_whitespace(text))
+        t = re.sub(
+            r'^(?:[【\[]\s*題組[^\n】\]]*[】\]]\s*|'
+            r'(?:請?閱讀以下?(?:短?文|文章|資料|對話|實驗|報導|詩詞)[^。\n]{0,30}[：:。\n]\s*)|'
+            r'(?:第\s*\d+\s*(?:至|到|~|～|-|–|—|、|及|與)\s*第?\s*\d+\s*小?題(?:為題組)?[：:。\n\s]*))',
+            '',
+            t
+        )
+        return re.sub(r'[^\w\u4e00-\u9fa5]', '', t)
+
+    def extract_group_explicit_range(text: str):
+        if not text:
+            return None
+        t = unicodedata.normalize("NFKC", text)
+        m = re.search(r'(?:第\s*|題組\s*)?(\d{1,2})\s*(?:至|到|~|～|-|–|—|−)\s*(?:第\s*)?(\d{1,2})\s*小?題', t)
+        if not m:
+            m = re.search(r'(?:題組|回答|第)\s*(\d{1,2})\s*(?:至|到|~|～|-|–|—|−)\s*(?:第\s*)?(\d{1,2})(?=\s*(?:為題組|題|小題|[)）\]】]|$))', t)
+        if not m:
+            m = re.search(r'(?:第\s*)?(\d{1,2})\s*[、,及與和]\s*(?:第\s*)?(\d{1,2})\s*小?題(?:為題組)?', t)
+        if m:
+            try:
+                s_n, e_n = int(m.group(1)), int(m.group(2))
+                if 1 <= s_n < e_n <= 90 and (e_n - s_n) <= 15:
+                    return (s_n, e_n)
+            except Exception:
+                pass
+        return None
+
+    def extract_group_base_tag(q_num_str: str) -> str:
+        s = unicodedata.normalize("NFKC", str(q_num_str).strip())
+        m_cn = re.match(r'^([一二三四五六七八九十]+)', s)
+        if m_cn:
+            return f"CN_{m_cn.group(1)}"
+        m_sub = re.match(r'^(\d+)[\-_(（.]', s)
+        if m_sub:
+            return f"SUB_{m_sub.group(1)}"
+        m_alpha_sub = re.match(r'^(\d+)[a-zA-Z]$', s)
+        if m_alpha_sub:
+            return f"SUB_{m_alpha_sub.group(1)}"
+        return ""
+
+    def extract_pure_int(q_num_str: str):
+        s = unicodedata.normalize("NFKC", str(q_num_str).strip())
+        m = re.match(r'^(\d+)$', s)
+        return int(m.group(1)) if m else None
+
+    n = len(questions)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    sc_list = [norm_sc_whitespace(str(q.get("shared_context", "") or "")) for q in questions]
+    fp_list = [strip_group_header_for_cmp(sc) for sc in sc_list]
+    rng_list = [
+        extract_group_explicit_range(sc_list[i] + "\n" + str(questions[i].get("question_text", ""))[:160])
+        for i in range(n)
+    ]
+    tag_list = [extract_group_base_tag(questions[i].get("question_number", "")) for i in range(n)]
+    num_list = [extract_pure_int(questions[i].get("question_number", "")) for i in range(n)]
+
+    for i in range(n):
+        rng = rng_list[i]
+        if rng and sc_list[i]:
+            for j in range(n):
+                if i == j:
+                    continue
+                if num_list[j] is not None and rng[0] <= num_list[j] <= rng[1]:
+                    union(i, j)
+                elif rng_list[j] == rng:
+                    union(i, j)
+
+    tag_first_idx = {}
+    for i in range(n):
+        t = tag_list[i]
+        if t:
+            if t in tag_first_idx:
+                union(tag_first_idx[t], i)
+            else:
+                tag_first_idx[t] = i
+
+    for i in range(n):
+        if len(fp_list[i]) < 20:
+            continue
+        for j in range(i + 1, n):
+            if len(fp_list[j]) < 20 or find(i) == find(j):
+                continue
+            if num_list[i] is not None and num_list[j] is not None and abs(num_list[i] - num_list[j]) > 10:
+                continue
+            if abs(i - j) > 10:
+                continue
+            a, b = fp_list[i], fp_list[j]
+            shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+            if (
+                shorter == longer
+                or (len(shorter) >= 25 and shorter in longer and (len(shorter) / len(longer)) >= 0.65)
+                or (SequenceMatcher(None, a[:600], b[:600]).ratio() >= 0.78)
+            ):
+                union(i, j)
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    for idxs in groups.values():
+        if len(idxs) <= 1:
+            if sc_list[idxs[0]]:
+                questions[idxs[0]]["shared_context"] = sc_list[idxs[0]]
+            continue
+        candidates = [sc_list[i] for i in idxs if sc_list[i]]
+        if not candidates:
+            continue
+
+        def score_sc(s: str) -> tuple:
+            penalty = 1 if any(bad in s[:30] for bad in ["（續", "(續", "續前"]) else 0
+            return (-penalty, len(s))
+
+        canonical_sc = max(candidates, key=score_sc)
+        for i in idxs:
+            questions[i]["shared_context"] = canonical_sc
+            qt = str(questions[i].get("question_text", "") or "").strip()
+            if len(canonical_sc) >= 40 and len(qt) > len(canonical_sc) and qt.startswith(canonical_sc[:40]):
+                stripped_qt = qt[len(canonical_sc):].strip()
+                if len(stripped_qt) >= 5:
+                    questions[i]["question_text"] = stripped_qt
+
+    return questions
+
 def normalize_and_merge_subject_taxonomy(taxonomy: dict) -> dict:
     """將 subject.json 中的所有鍵和值轉為繁體，並自動合併與去重"""
     new_taxonomy = {}
@@ -404,13 +599,21 @@ def sanitize_latex_syntax(text: str) -> str:
             diff = env_matches.count(env) - end_matches.count(env)
             text += (f"\\end{{{env}}}" * diff)
 
-    # 4. 修復缺失反斜線之常用數學運算符與希臘字母
+    # 4. 僅在 $ ... $ / $$ ... $$ 數學環境內部修復缺失反斜線之數學運算符，避免誤傷英文單字 (如 in, times, text, cup)
     latex_keywords = (
         r'frac|sqrt|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|'
         r'Delta|Omega|times|cdot|pm|le|ge|neq|approx|sim|in|notin|subset|'
         r'cup|cap|vec|mathbf|text|log|ln|sin|cos|tan|cot|sec|csc|lim|infty'
     )
-    text = re.sub(rf'(?<!\\)\b({latex_keywords})\b(?=\{{|\s|[0-9a-zA-Z])', r'\\\1', text)
+    math_segments = re.split(r'(\$\$[\s\S]*?\$\$|\$[^$\n]*?\$)', text)
+    for idx in range(len(math_segments)):
+        if idx % 2 == 1:
+            math_segments[idx] = re.sub(
+                rf'(?<!\\)\b({latex_keywords})\b(?=\{{|\s|[0-9a-zA-Z])',
+                r'\\\1',
+                math_segments[idx]
+            )
+    text = "".join(math_segments)
 
     # 5. 處理 $$ ... $$ 區塊（防止 KaTeX 多重巢狀包裹）
     def clean_display_block(m):
@@ -447,9 +650,11 @@ def sanitize_latex_syntax(text: str) -> str:
 
     text = re.sub(r'(?<!\$)\$([^\$\n]+?)\$(?!\$)', fix_inline_math, text)
 
-    # 7. 全文奇偶 $ 符號防禦補齊（避免單一漏字導致整篇詳解全反白）
+    # 7. 全文奇偶 $ 符號防禦補齊（若為純貨幣符號如 $500 且無 LaTeX 指令，絕不誤補尾端 $）
     if text.count('$') % 2 != 0:
-        text += '$'
+        has_currency_dollar = bool(re.search(r'(?<!\\)\$\s*\d', text))
+        if not (has_currency_dollar and "\\" not in text):
+            text += '$'
     
     # 🚀 3. 本地開源 AST 語法修補（補齊未閉合大括號、刪除孤立括號）
     text = ast_repair_latex(text)
@@ -1581,7 +1786,6 @@ class LiveDashboardMetrics:
         self.history_file = "telemetry_history.json"
         self._last_history_save_ts = 0.0
         self.history_data = self.load_history()
-        self.save_history(force=True)
 
         # 🚨 全域結構化錯誤帳本 (Global Error Ledger)
         self.error_ledger_file = "pipeline_error_ledger.json"
@@ -2607,16 +2811,30 @@ class GeminiFreeTierManager:
             f"{json.dumps(schema_json)}. Output ONLY the raw JSON object, without markdown codeblock."
         )
         
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_msg},
-                {"role": "user", "content": prompt_text}
-            ],
-            response_format={"type": "json_object"},
-            temperature=temperature,
-            max_tokens=4096
-        )
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_msg},
+                    {"role": "user", "content": prompt_text}
+                ],
+                response_format={"type": "json_object"},
+                temperature=temperature,
+                max_tokens=4096
+            )
+        except Exception as rf_err:
+            if "400" in str(rf_err) or "response_format" in str(rf_err).lower():
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": prompt_text}
+                    ],
+                    temperature=temperature,
+                    max_tokens=4096
+                )
+            else:
+                raise
         
         msg = response.choices[0].message
         raw_text = msg.content or getattr(msg, "reasoning", "") or getattr(msg, "reasoning_content", "") or ""
@@ -2724,6 +2942,7 @@ class GeminiFreeTierManager:
                             "difficulty_level": s2.get("difficulty_level", 5),
                             "difficulty_reason": s2.get("difficulty_reason", "綜合考題"),
                             "topic_category": s2.get("topic_category", "必修_綜合主題"),
+                            "topic_categories": [s2.get("topic_category", "必修_綜合主題")],
                             "techniques_used": s2.get("techniques_used", ["必修_解題方法"])
                         })
 
@@ -3029,6 +3248,21 @@ class GeminiFreeTierManager:
                     break
                     
             if client is None:
+                now_chk = time.time()
+                with self.lock:
+                    all_dead_or_rpd = all(
+                        k.is_disabled or k.is_model_rpd_exhausted(m, now_chk)
+                        for k in self.keys for m in candidate_models
+                    )
+                if all_dead_or_rpd:
+                    has_imgs = any(isinstance(c, Image.Image) for c in contents) if isinstance(contents, list) else False
+                    if not has_imgs:
+                        res_fb, _ = self._generate_with_universal_fallback(
+                            contents, response_schema, temperature, task_desc=f"{task_desc} [全RPD耗盡備援]"
+                        )
+                        if res_fb:
+                            return res_fb, None
+                    raise RPDExhaustedException("所有可用金鑰與模型之每日配額 (RPD) 皆已耗盡或失效！")
                 logging.info("⏳ [全梯隊滿載] 所有模型額度短暫冷卻中，等待 1.5 秒...")
                 smart_sleep(1.5)
                 attempts += 1
@@ -3171,13 +3405,13 @@ class GeminiFreeTierManager:
                 # 🚀 檢測本題是否包含 PIL 圖片（若無圖片，則可安全切換至第三方大模型備援）
                 has_pil_images = any(isinstance(c, Image.Image) for c in contents) if isinstance(contents, list) else False
                 
-                # 🚀 404 錯誤（模型端點不存在或代理路徑未對應）：不更換金鑰，只將該模型自候選名單中移除
+                # 🚀 404 錯誤（模型端點不存在或代理路徑未對應）：不更換金鑰，僅移除本次候選或直連無效模型
                 if e.code == 404 or "not found" in err_str or "is not found for api version" in err_str:
-                    logging.warning(f"⏭️ [404 模型無效/代理端點未支援] 模型 {model} 回傳 404，金鑰保持有效，立即換下一個模型...")
+                    logging.warning(f"⏭️ [404 模型無效/代理端點未支援] 模型 {model} (Proxy: {proxy_label}) 回傳 404，金鑰保持有效，立即換下一個模型...")
                     with self.lock:
-                        if model in candidate_models:
+                        if model in candidate_models and len(candidate_models) > 1:
                             candidate_models.remove(model)
-                        if model in self.models:
+                        if chosen_proxy is None and model in self.models and len(self.models) > 1:
                             self.models.remove(model)
                     smart_sleep(0.3)
                     continue
@@ -3270,9 +3504,10 @@ class GeminiFreeTierManager:
                 if e.code == 429 or "quota" in err_str or "exhausted" in err_str:
                     self.handle_rate_limit_error(key_obj, model, err_str)
                     
-                    # 🚨 遇到 429 時，主動將當前模型移至候選清單末尾，讓 3.6 / 3.5 / Lite 自動接管下一次請求
-                    if candidate_models and len(candidate_models) > 1:
-                        candidate_models.append(candidate_models.pop(0))
+                    # 🚨 遇到 429 時，精確將觸發限流的 model 移至候選清單末尾
+                    if model in candidate_models and len(candidate_models) > 1:
+                        candidate_models.remove(model)
+                        candidate_models.append(model)
                     
                     # 多 Key 智慧備援分流
                     fallback_threshold = max(5, int(len(self.keys) * 0.8))
@@ -3299,7 +3534,8 @@ class GeminiFreeTierManager:
                 if "timeout" in err_msg or "time out" in err_msg:
                     logging.warning(f"⚠️ [API 呼叫超時] (嘗試第 {attempts} 次): {e}。進行金鑰降溫與平滑重試...")
                     with self.lock:
-                        key_obj.request_times.extend([time.time()] * 5)
+                        if key_obj and model:
+                            key_obj.mark_model_rate_limited(model, cooldown_seconds=20.0)
                 else:
                     logging.exception(f"發生未預期錯誤（嘗試第 {attempts} 次）: {e}")
                 smart_sleep(2)
@@ -3840,9 +4076,9 @@ def update_subject_taxonomy(normalized_subject: str, solution_data: dict):
 
         if updated:
             try:
-                # 寫回前進行排序去重
-                SUBJECT_TAXONOMY[normalized_subject]["topics"] = sorted(list(dict.fromkeys(SUBJECT_TAXONOMY[normalized_subject]["topics"])))
-                SUBJECT_TAXONOMY[normalized_subject]["techniques"] = sorted(list(dict.fromkeys(SUBJECT_TAXONOMY[normalized_subject]["techniques"])))
+                # 寫回前進行排序去重（使用標準化後的 clean_sub_key，避免已移除的別名引發 KeyError）
+                SUBJECT_TAXONOMY[clean_sub_key]["topics"] = sorted(list(dict.fromkeys(SUBJECT_TAXONOMY[clean_sub_key]["topics"])))
+                SUBJECT_TAXONOMY[clean_sub_key]["techniques"] = sorted(list(dict.fromkeys(SUBJECT_TAXONOMY[clean_sub_key]["techniques"])))
                 with open("subject.json", "w", encoding="utf-8") as f:
                     json.dump(SUBJECT_TAXONOMY, f, ensure_ascii=False, indent=4)
             except Exception as e:
@@ -4156,49 +4392,6 @@ class ExamParser:
             logging.error(f"❌ 轉換 PDF {pdf_path} 為圖片時出錯: {e}")
         return image_paths
     
-    def extract_rubric_visual(self, rubric_pdf: Optional[str], img_dir: str) -> Dict[str, Dict]:
-        """叫 AI 去看評分標準 PDF，抓出每一題的答案圖座標與給分文字 (併行處理提速)"""
-        if not rubric_pdf or not os.path.exists(rubric_pdf):
-            return {}
-            
-        logging.info("🎨 正在執行「跨頁縫合級」評分標準視覺併行萃取...")
-        task_id = uuid.uuid4().hex[:6]
-        temp_images = []
-        
-        try:
-            with fitz.open(rubric_pdf) as doc:
-                cat = doc.pdf_catalog()
-                if cat > 0: doc.xref_set_key(cat, "StructTreeRoot", "null")
-                
-                # 1. 先將所有頁面轉為臨時圖片
-                for page_num in range(len(doc)):
-                    page = doc[page_num]
-                    pix = page.get_pixmap(dpi=300)
-                    img_path = f"temp_rubric_{task_id}_{page_num}.png"
-                    pix.save(img_path)
-                    temp_images.append((page_num, img_path))
-        except Exception as e:
-            logging.error(f"無法開啟或轉換評分 PDF: {e}")
-            return {}
-            
-        rubric_data_map = {}
-        
-        # 定義專用的 Pydantic 用於解析評分卷 (已補上實體 Field 描述以供 Schema 傳遞)
-        class RubricItem(BaseModel):
-            question_number: str = Field(description="題號，例如 '37', '39', '40', '41'")
-            criteria_text: str = Field(description="本題在本頁對應的完整評分原則與滿分參考答案文字敘述。")
-            bboxes: List[List[int]] = Field(
-                default=[], 
-                description="包覆該題在原圖中所有評分內容（含標題、參考答案與評分原則）的 Bounding Box。格式必須為 [[ymin, xmin, ymax, xmax]]，所有坐標必須規格化至 0 到 1000 的整數區間（左上角為 [0,0]，右下角為 [1000,1000]）。"
-            )
-
-        class RubricPage(BaseModel):
-            items: List[RubricItem] = Field(description="本頁中所有非選擇題評分原則的條目列表。")
-
-        # 用於保存各頁面解析出來的 Bounding Boxes 與文字資料
-        parsed_pages_results = [None] * len(temp_images)
-        results_lock = threading.Lock()
-        
     @staticmethod
     def extract_via_mineru(pdf_path: str, output_dir: str, max_pages: int = 25) -> Optional[str]:
         if not pdf_path or not os.path.exists(pdf_path):
@@ -4260,7 +4453,6 @@ class ExamParser:
                 popen_kwargs = {"env": sub_env}
                 if os.name == "posix":
                     popen_kwargs["start_new_session"] = True
-                    # 降低 CPU 調度優先級 (nice +10)，永遠優先保留算力給 GitHub Runner 心跳與系統程序
                     popen_kwargs["preexec_fn"] = lambda: os.nice(10)
 
                 proc = subprocess.Popen(cmd, **popen_kwargs)
@@ -4277,7 +4469,6 @@ class ExamParser:
                     with open(best_md, "r", encoding="utf-8") as f:
                         md_content = f.read()
 
-                    # 🧹 隨手清理 MinerU 產生的龐大除錯中介 PDF (*_layout.pdf, *_spans.pdf, *_origin.pdf)，節省磁碟
                     for trash_pat in ["*_layout.pdf", "*_spans.pdf", "*_origin.pdf"]:
                         for tf in glob.glob(os.path.join(output_dir, "**", trash_pat), recursive=True):
                             try: os.remove(tf)
@@ -4289,7 +4480,7 @@ class ExamParser:
                     logging.warning(f"⚠️ 找不到 Markdown！目標目錄 {output_dir} 無有效產出。")
 
             except subprocess.TimeoutExpired:
-                logging.warning(f"⏳ [MinerU 逾時 240s] 正在連根清除整個進程群組，防止孤兒程序佔用記憶體...")
+                logging.warning("⏳ [MinerU 逾時 240s] 正在連根清除整個進程群組，防止孤兒程序佔用記憶體...")
                 if proc is not None:
                     try:
                         if os.name == "posix":
@@ -4323,42 +4514,75 @@ class ExamParser:
         try:
             import cv2
             import numpy as np
-            
+
             img_np = np.array(pil_img.convert("L"))
-            
-            # 1. 傾斜偵測與自動水平校正 (Deskewing)
-            coords = np.column_stack(np.where(img_np < 200)) # 抓取深色文字像素
+
+            coords = np.column_stack(np.where(img_np < 200))
             if len(coords) > 500:
                 angle = cv2.minAreaRect(coords)[-1]
                 if angle < -45:
                     angle = -(90 + angle)
                 else:
                     angle = -angle
-                # 僅在微小傾斜 (0.5度 ~ 15度) 時進行旋轉，避免直排文字被誤轉 90 度
                 if 0.5 < abs(angle) < 15.0:
                     (h, w) = img_np.shape[:2]
                     center = (w // 2, h // 2)
                     M = cv2.getRotationMatrix2D(center, angle, 1.0)
                     img_np = cv2.warpAffine(img_np, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
-            # 2. CLAHE 局部自適應對比度增強 (凸顯被影印雜訊掩蓋的負號、小數點、根號)
             clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
             enhanced = clahe.apply(img_np)
-            
-            # 3. 雙邊濾波去噪 (去除紙張雜斑灰階，保留文字高頻銳利邊緣)
             denoised = cv2.bilateralFilter(enhanced, d=5, sigmaColor=60, sigmaSpace=60)
-            
             return Image.fromarray(denoised).convert("RGB")
-        except Exception as e:
+        except Exception:
             from PIL import ImageEnhance
             enhancer = ImageEnhance.Contrast(pil_img)
             return enhancer.enhance(1.4)
 
-        # 2. 定義併行呼叫 API 函數
+    def extract_rubric_visual(self, rubric_pdf: Optional[str], img_dir: str) -> Dict[str, Dict]:
+        """叫 AI 去看評分標準 PDF，抓出每一題的答案圖座標與給分文字 (併行處理提速)"""
+        if not rubric_pdf or not os.path.exists(rubric_pdf):
+            return {}
+
+        logging.info("🎨 正在執行「跨頁縫合級」評分標準視覺併行萃取...")
+        task_id = uuid.uuid4().hex[:6]
+        temp_images = []
+
+        try:
+            with fitz.open(rubric_pdf) as doc:
+                cat = doc.pdf_catalog()
+                if cat > 0: doc.xref_set_key(cat, "StructTreeRoot", "null")
+
+                for page_num in range(len(doc)):
+                    page = doc[page_num]
+                    pix = page.get_pixmap(dpi=300)
+                    img_path = f"temp_rubric_{task_id}_{page_num}.png"
+                    pix.save(img_path)
+                    temp_images.append((page_num, img_path))
+        except Exception as e:
+            logging.error(f"無法開啟或轉換評分 PDF: {e}")
+            return {}
+
+        rubric_data_map = {}
+
+        class RubricItem(BaseModel):
+            question_number: str = Field(description="題號，例如 '37', '39', '40', '41'")
+            criteria_text: str = Field(description="本題在本頁對應的完整評分原則與滿分參考答案文字敘述。")
+            bboxes: List[List[int]] = Field(
+                default=[],
+                description="包覆該題在原圖中所有評分內容（含標題、參考答案與評分原則）的 Bounding Box。格式必須為 [[ymin, xmin, ymax, xmax]]，所有坐標必須規格化至 0 到 1000 的整數區間（左上角為 [0,0]，右下角為 [1000,1000]）。"
+            )
+
+        class RubricPage(BaseModel):
+            items: List[RubricItem] = Field(description="本頁中所有非選擇題評分原則的條目列表。")
+
+        parsed_pages_results = [None] * len(temp_images)
+        results_lock = threading.Lock()
+
         def process_rubric_page(page_num, img_path):
             if not os.path.exists(img_path):
                 return
-            
+
             prompt = f"""這是一份考試的【非選擇題評分原則】。
             這是一份非選擇題評分原則的第 {page_num+1} 頁。
             請執行以下任務：
@@ -4375,14 +4599,14 @@ class ExamParser:
             - y term 代表垂直方向（高度），x term 代表水平方向（寬度）。
             - **【橫向無限寬幅原則】**：因為評分原則採整行橫排。請務必將 Bounding Box 的水平寬度拉到最大！**強制將 xmin 設為 10 到 50 之間，xmax 設為 950 到 990 之間**。這樣能確保整行文字與附屬表格被完整裁切，絕對不允許從左右兩側切斷文字！
             """
-            
+
             try:
                 with Image.open(img_path) as pil_img:
                     res, err = self.ai_manager.generate_with_retry(
                         contents=[prompt, pil_img],
                         response_schema=RubricPage,
                         temperature=0.0,
-                        preferred_model="gemini-3.5-flash-lite",  # 🚨 升級為最新 3.5-Lite，大幅提升 Bounding Box 坐標與表格框選精度
+                        preferred_model="gemini-3.5-flash-lite",
                         enable_thinking=False
                     )
                     if res and 'items' in res:
@@ -4395,18 +4619,17 @@ class ExamParser:
                     try: os.remove(img_path)
                     except Exception: pass
 
-        # 3. 多執行緒同步發送 API 請求
-        max_workers = min(len(temp_images), len(self.ai_manager.keys) * 2, 6)
+        max_workers = min(len(temp_images), max(1, len(self.ai_manager.keys)) * 2, 6)
         if max_workers > 0:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 executor.map(lambda x: process_rubric_page(*x), temp_images)
 
-        # 4. 在主線程中安全進行影像裁切，避免 PyMuPDF 跨線程衝突
+        crop_doc = None
         try:
             crop_doc = fitz.open(rubric_pdf)
             cat = crop_doc.pdf_catalog()
             if cat > 0: crop_doc.xref_set_key(cat, "StructTreeRoot", "null")
-            
+
             for page_num, items in enumerate(parsed_pages_results):
                 if not items:
                     continue
@@ -4415,15 +4638,13 @@ class ExamParser:
                     q_num = item.get('question_number')
                     criteria_text = item.get('criteria_text', '')
                     bboxes = item.get('bboxes', [])
-                    
+
                     if not q_num:
                         continue
-                        
-                    # 主線程安全裁切
-                    # 主線程安全裁切（過濾 N/A 等非法斜線路徑字元）
+
                     safe_q = safe_filename(str(q_num)).replace(" ", "")
                     new_imgs = self.execute_crop(page, bboxes, img_dir, f"Rubric_{safe_q}_p{page_num}")
-                    
+
                     if q_num in rubric_data_map:
                         rubric_data_map[q_num]["text"] += "\n(續前頁)\n" + criteria_text
                         rubric_data_map[q_num]["paths"].extend(new_imgs)
@@ -4432,9 +4653,12 @@ class ExamParser:
                             "text": criteria_text,
                             "paths": new_imgs
                         }
-            crop_doc.close()
         except Exception as e:
             logging.error(f"主線程評分標準裁切失敗: {e}")
+        finally:
+            if crop_doc is not None:
+                try: crop_doc.close()
+                except Exception: pass
 
         return rubric_data_map
 
@@ -4792,8 +5016,7 @@ class ExamParser:
         🚨【全方位審查與糾錯任務（涵蓋純文字與無圖題）】🚨：
         0. **【🚨 嚴禁劇透：題幹必須保留挖空】**：
            - 題幹是給學生作答的題目！**絕對嚴禁將詳解中的答案數字直接填回題幹空格中**！
-           - 若題幹原本為 `[ 15-1 ][ 15-2 ][ 15-3 ]` 或 `______`，必須百分之百維持挖空結構，絕對不可替換為解答數值（如不可改為 `\\sqrt{442}`）！
-        
+           - 若題幹原本為 `[ 15-1 ][ 15-2 ][ 15-3 ]` 或 `______`，必須百分之百維持挖空結構，絕對不可替換為解答數值（如不可改為 `\\sqrt{{442}}`）！
         1. **【數理公式與計算過程審查（極重要）】**：
            - 仔細驗算詳解中的每一道代數計算、化學計量、物理定律列式。
            - 抓出 OCR 掃描最常犯的硬傷：**負號漏抓**（如將負值誤讀為正值）、**分數線遺失**（如 `1/2` 誤讀為 `12`）、**指數/下標變形**（如 $10^{-3}$ 誤讀為 $10-3$）。
@@ -5334,22 +5557,27 @@ class ExamParser:
         """
         
         arbitration_contents = [prompt]
-        target_page_idx = q_data.get('page_number', 1) - 1
-        if 0 <= target_page_idx < len(q_data.get('question_page_image_paths', [])):
-            q_img_path = q_data['question_page_image_paths'][target_page_idx]
-            if os.path.exists(q_img_path):
-                arbitration_contents.append(Image.open(q_img_path))
-                
-        for ans_p in q_data.get('answer_page_image_paths', []):
-            if os.path.exists(ans_p):
-                arbitration_contents.append(Image.open(ans_p))
-                
+        opened_arb_imgs = []
         try:
+            target_page_idx = q_data.get('page_number', 1) - 1
+            if 0 <= target_page_idx < len(q_data.get('question_page_image_paths', [])):
+                q_img_path = q_data['question_page_image_paths'][target_page_idx]
+                if os.path.exists(q_img_path):
+                    im = Image.open(q_img_path)
+                    opened_arb_imgs.append(im)
+                    arbitration_contents.append(im)
+                    
+            for ans_p in q_data.get('answer_page_image_paths', []):
+                if os.path.exists(ans_p):
+                    im = Image.open(ans_p)
+                    opened_arb_imgs.append(im)
+                    arbitration_contents.append(im)
+
             res, err = self.ai_manager.generate_with_retry(
                 contents=arbitration_contents,
                 response_schema=AcademicArbitration,
                 temperature=0.0,
-                preferred_model="gemini-4-hydrogen",  # 🚨 升級為最新 Gemini 4 Hydrogen，兼具高推理與 2.5 倍速度
+                preferred_model="gemini-4-hydrogen",
                 enable_thinking=True,
                 thinking_level="HIGH",
                 task_desc="[終極學術仲裁 (Gemini 4 Hydrogen)]"
@@ -5363,6 +5591,10 @@ class ExamParser:
         except Exception as e:
             logging.error(f"執行學術仲裁 API 呼叫失敗: {e}")
             return None
+        finally:
+            for im in opened_arb_imgs:
+                try: im.close()
+                except Exception: pass
             
     def clean_and_verify_questions(self, questions: list) -> list:
         """
@@ -5766,8 +5998,8 @@ class ExamParser:
                 math_type = "數學A / 數學甲（對應理工醫農科，範圍包含複數極式、棣美弗定理、空間向量、矩陣線性變換、微積分、立體幾何等高階內容）"
             elif any(x in subject for x in ["B", "乙"]):
                 math_type = "數學B / 數學乙（對應社會組、商管文法科，不包含複數平面與極式，空間著重基本經緯度與二元不等式，矩陣著重基礎運算與轉移矩陣）"
-            elif any(x in subject for x in ["國語", "國綜", "國文", "國語文"]):
-                normalized_subject = "國文"
+        elif any(x in subject for x in ["國語", "國綜", "國文", "國語文"]):
+            normalized_subject = "國文"
         # 根據標準化後的學科讀取知識分類與難度量表
         current_allowed = SUBJECT_TAXONOMY.get(normalized_subject, {"topics": [], "techniques": []})
         if normalized_subject == "自然":
@@ -5931,12 +6163,19 @@ class ExamParser:
             logging.info("📸 正在將原卷與解答 PDF 轉換成黃金 300 DPI 整頁圖片...")
             GLOBAL_METRICS.set_stage(f"📸 正在將試卷與解答 PDF 轉換為 300 DPI 整頁影像 ({year} {subject})")
 
-            # 🚨 確定題目卷圖片路徑與解答卷圖片路徑
-            if is_combined_pdf and mock_sol_page_indices:
+            # 🚨 確定題目卷圖片路徑與解答卷圖片路徑（僅模擬考快車道跳過 extract_clean_answers，段考合卷仍需萃取答案）
+            if is_mock_paper and is_combined_pdf and mock_sol_page_indices:
                 sol_start_p = mock_sol_page_indices[0]
                 q_image_paths = all_rendered_pages[:sol_start_p]
                 a_image_paths = [all_rendered_pages[i] for i in mock_sol_page_indices]
                 ans_text, ans_page_indices = "詳解本已在模考快車道就緒。", mock_sol_page_indices
+            elif is_combined_pdf and mock_sol_page_indices:
+                sol_start_p = mock_sol_page_indices[0]
+                q_image_paths = all_rendered_pages[:sol_start_p]
+                a_image_paths = [all_rendered_pages[i] for i in mock_sol_page_indices]
+                ans_text, ans_page_indices = self.extract_clean_answers(a_pdf, target_subject=subject, target_year=year)
+                if not ans_page_indices:
+                    ans_page_indices = mock_sol_page_indices
             elif is_combined_pdf:
                 all_rendered_pages = self.pdf_to_images(q_pdf, "page", img_dir, dpi=300)
                 ans_text, ans_page_indices = self.extract_clean_answers(a_pdf, target_subject=subject, target_year=year)
@@ -5976,9 +6215,10 @@ class ExamParser:
             stage1_cache = {"processed_pages": [], "questions": []}
             mineru_md_path = os.path.join(img_dir, "mineru_output.md")
             
-            # 1. 優先嘗試全卷 MinerU 本地解析
-            if not os.path.exists(mineru_md_path) and not getattr(self, "_mineru_attempted", False):
-                self._mineru_attempted = True
+            # 1. 優先嘗試全卷 MinerU 本地解析（以本卷區域變數追蹤，絕不鎖死後續考卷）
+            mineru_attempted_this_paper = False
+            if not os.path.exists(mineru_md_path) and not mineru_attempted_this_paper:
+                mineru_attempted_this_paper = True
                 mineru_res = self.extract_via_mineru(q_pdf, img_dir)
                 if mineru_res:
                     with open(mineru_md_path, "w", encoding="utf-8") as mf:
@@ -6032,38 +6272,17 @@ class ExamParser:
                 batch_raw_texts = []
                 for p_num in batch_pages:
                     full_page_filepath = q_image_paths[p_num]
-                    raw_img = Image.open(full_page_filepath)
-                    
-                    # 🚀 1. 模擬考掃描檔自動增強：提升細小符號與微淡筆畫清晰度
-                    enhanced_img = self.enhance_scanned_image_for_ocr(raw_img)
+                    with Image.open(full_page_filepath) as raw_img:
+                        # 🚀 1. 模擬考掃描檔自動增強：提升細小符號與微淡筆畫清晰度
+                        enhanced_img = self.enhance_scanned_image_for_ocr(raw_img)
                     batch_pil_imgs.append(enhanced_img)
-                    
-                    # 🚀 2. 開源真理層裝配：優先使用 MinerU 全卷解析結果
-                    mineru_md_path = os.path.join(img_dir, "mineru_output.md")
-                    
-                    # 試卷開頭直接將 PDF 餵給 MinerU（整卷只執行一次）
-                    if not os.path.exists(mineru_md_path) and not getattr(self, "_mineru_attempted", False):
-                        self._mineru_attempted = True
-                        mineru_res = self.extract_via_mineru(q_pdf, img_dir)
-                        if mineru_res:
-                            with open(mineru_md_path, "w", encoding="utf-8") as mf:
-                                mf.write(mineru_res)
 
-                    page_text = ""
-                    if os.path.exists(mineru_md_path):
-                        try:
-                            # 讀取 MinerU 產出的完整 Markdown，不再切斷前 4000 字
-                            with open(mineru_md_path, "r", encoding="utf-8") as mf:
-                                full_mineru_text = mf.read()
-                            # 依題號與段落提供給當前批次
-                            page_text = full_mineru_text
-                        except Exception: pass
+                    open_source_md = self.extract_clean_markdown_from_pdf(q_pdf, p_num)
+                    page_text = open_source_md if open_source_md else doc[p_num].get_text("text")
+                    batch_raw_texts.append(f"--- 第 {p_num+1} 頁純文字對照 ---\n" + s2t(page_text))
 
-                    if not page_text:
-                        open_source_md = self.extract_clean_markdown_from_pdf(q_pdf, p_num)
-                        page_text = open_source_md if open_source_md else doc[p_num].get_text("text")
-
-                    batch_raw_texts.append(f"--- 第 {p_num+1} 頁開源高精排版與公式真理層 (MinerU) ---\n" + s2t(page_text))
+                if full_mineru_text:
+                    batch_raw_texts.append("=== 全卷 MinerU 高精排版與公式真理層（供本批次交叉校對） ===\n" + s2t(full_mineru_text))
                     
                 try:
                     batch_text_combined = "\n\n".join(batch_raw_texts)
@@ -6160,7 +6379,7 @@ class ExamParser:
                        - **【強制規定】**：在 `answer` 欄位中，**必須**將每一個格子所對應的答案字元（包含數字、正負號或特定根號代號）依序填入，並以半形逗號 `,` 隔開！
                        - 例如：
                          * 若題目為 $a=[ 10-1 ][ 10-2 ]$, $b=[ 10-3 ]$，其中 $a = -4$, $b = 3$，其對應畫卡格答案分別為 `-`、`4`、`3`，則 `answer` 欄位必須寫成 `-,4,3`，絕對不可直接相連寫成 `-43`。
-                         * 若選填題 A 答案為 $\frac{9}{10}$，畫卡格 9-10 為 9、1、0，則寫成 `9,1,0`，絕對不可寫成 `910`。
+                         * 若選填題 A 答案為 $\\frac{{9}}{{10}}$，畫卡格 9-10 為 9、1、0，則寫成 `9,1,0`，絕對不可寫成 `910`。
                     8. **🚨【英文科五大題型專屬擷取剛性規範】🚨**：
                        - **【詞彙題 (Vocabulary)】**：題幹完整擷取，選項為標準 4 個單字 (A, B, C, D)，`question_type` 為 `"單選題"`。
                        - **【綜合測驗 (Cloze Test)】**：
@@ -6280,14 +6499,23 @@ class ExamParser:
                     
                     batch_contents_with_labels = [prompt_stage_1]
                     
-                    # 💡 若 MinerU 已經成功產出真理層，圖片只作本地備份，不傳送給 AI，大省 Token 與避免幻覺！
+                    # 💡 若 MinerU 已產出真理層，純文字頁免傳大圖省 Token；但含有圖表/向量圖/純掃描頁必須附圖以精準框選 image_bboxes！
                     has_mineru_truth = os.path.exists(os.path.join(img_dir, "mineru_output.md"))
-                    if not has_mineru_truth:
-                        for idx, p_num in enumerate(batch_pages):
+                    skipped_imgs = 0
+                    for idx, p_num in enumerate(batch_pages):
+                        page_obj = doc[p_num]
+                        page_has_graphics = (
+                            len(page_obj.get_images()) > 0
+                            or len(page_obj.get_drawings()) > 10
+                            or len(page_obj.get_text("text").strip()) < 30
+                        )
+                        if (not has_mineru_truth) or page_has_graphics:
                             batch_contents_with_labels.append(f"=== 原卷 PDF 第 {p_num+1} 頁影像 ===")
                             batch_contents_with_labels.append(batch_pil_imgs[idx])
-                    else:
-                        logging.info(f"⚡ [純文字極速通道] 本批次直接使用 MinerU 高精文字與公式，跳過整頁大圖上傳 (Token 節省 75%)！")
+                        else:
+                            skipped_imgs += 1
+                    if skipped_imgs > 0:
+                        logging.info(f"⚡ [智慧極速通道] 本批次 {skipped_imgs}/{len(batch_pages)} 頁為純文字頁，直接使用 MinerU 文本跳過傳圖！")
                     
                     batch_contents_with_labels.append("\n\n=== 開源高精公式與排版真理層 ===")
                     batch_contents_with_labels.append(batch_text_combined)
@@ -6419,7 +6647,6 @@ class ExamParser:
                                         if duplicate_path:
                                             if duplicate_path not in q_data['image_paths']:
                                                 q_data['image_paths'].append(duplicate_path)
-                                                cropped_imgs.append(Image.open(duplicate_path))
                                             continue
                                         
                                         # 🚨 修正：呼叫具備「防止文字邊緣切斷」智能防禦的 execute_crop！
@@ -6429,7 +6656,6 @@ class ExamParser:
                                             for path in new_img_paths:
                                                 if path not in q_data['image_paths']:
                                                     q_data['image_paths'].append(path)
-                                                    cropped_imgs.append(Image.open(path))
                                                     batch_crops_cache[p_num].append({
                                                         "bbox": bbox,
                                                         "path": path
@@ -6462,7 +6688,6 @@ class ExamParser:
                                             if duplicate_path:
                                                 if duplicate_path not in opt['image_paths']:
                                                     opt['image_paths'].append(duplicate_path)
-                                                    cropped_imgs.append(Image.open(duplicate_path))
                                                 continue
                                             
                                             # 🚨 修正：選項附圖同步採用智能裁切
@@ -6473,7 +6698,6 @@ class ExamParser:
                                                 for path in new_img_paths:
                                                     if path not in opt['image_paths']:
                                                         opt['image_paths'].append(path)
-                                                        cropped_imgs.append(Image.open(path))
                                                         batch_crops_cache[p_num].append({
                                                             "bbox": bbox,
                                                             "path": path
@@ -6844,7 +7068,7 @@ class ExamParser:
                                             logging.warning(f"⚠️ [捏造攔截] 題號 {gap_num} AI 回傳佔位假題或捏造內容，已被拒絕收錄！")
                                             continue
 
-                                        new_q['_cropped_pil_images'] = [Image.open(p) for p in new_q['image_paths'] if os.path.exists(p)]
+                                        new_q['_cropped_pil_images'] = []
                                         all_extracted_questions.append(new_q)
                                         logging.info(f"🎯 [補漏成功] 已成功補回第 {gap_num} 題，並完成影像高精裁切與 PIL 緩衝。")
                                         break
@@ -6862,17 +7086,17 @@ class ExamParser:
                     except Exception as we:
                         logging.warning(f"更新 raw 快取失敗: {we}")
 
-                    official_explanations = {}
-                    if a_pdf: official_explanations.update(self.parse_detailed_explanations(a_pdf))
-                    if rubric_pdf: official_explanations.update(self.parse_detailed_explanations(rubric_pdf))
-                        
-                    for q_data in all_extracted_questions:
-                        matched_exp = None
-                        for key_num, exp_text in official_explanations.items():
-                            if is_precise_match(q_data, key_num):
-                                matched_exp = exp_text
-                                break
-                        q_data['official_explanation'] = matched_exp if matched_exp else ""
+                official_explanations = {}
+                if a_pdf: official_explanations.update(self.parse_detailed_explanations(a_pdf))
+                if rubric_pdf: official_explanations.update(self.parse_detailed_explanations(rubric_pdf))
+                    
+                for q_data in all_extracted_questions:
+                    matched_exp = None
+                    for key_num, exp_text in official_explanations.items():
+                        if is_precise_match(q_data, key_num):
+                            matched_exp = exp_text
+                            break
+                    q_data['official_explanation'] = matched_exp if matched_exp else ""
 
             except Exception as e:
                 logging.error(f"❌ [補漏引擎異常] 執行補漏時發生未預期錯誤: {e}")
@@ -7033,23 +7257,30 @@ class ExamParser:
             # 🌐【全卷跨頁穿透題組資源共享池 (Cross-Page Context & Asset Piercing Engine)】
             # =========================================================================
             def extract_group_explicit_range(text: str) -> tuple:
-                """精確提取『第28至32題為題組』、『回答第30~33題』等明確題號範圍 (start_num, end_num)"""
+                """精確提取各類題號區間（支援全型、破折號、頓號並列、第X至第Y題）"""
                 if not text: return None
-                m = re.search(r'(?:第\s*)?(\d+)\s*(?:至|到|~|～|-)\s*(\d+)\s*題', text)
+                t = unicodedata.normalize("NFKC", text)
+                m = re.search(r'(?:第\s*|題組\s*)?(\d{1,2})\s*(?:至|到|~|～|-|–|—|−)\s*(?:第\s*)?(\d{1,2})\s*小?題', t)
+                if not m:
+                    m = re.search(r'(?:題組|回答|第)\s*(\d{1,2})\s*(?:至|到|~|～|-|–|—|−)\s*(?:第\s*)?(\d{1,2})(?=\s*(?:為題組|題|小題|[)）\]】]|$))', t)
+                if not m:
+                    m = re.search(r'(?:第\s*)?(\d{1,2})\s*[、,及與和]\s*(?:第\s*)?(\d{1,2})\s*小?題(?:為題組)?', t)
                 if m:
                     try:
                         s_n, e_n = int(m.group(1)), int(m.group(2))
-                        if 1 <= s_n < e_n <= 90 and (e_n - s_n) <= 12:
+                        if 1 <= s_n < e_n <= 90 and (e_n - s_n) <= 15:
                             return (s_n, e_n)
                     except Exception: pass
                 return None
 
             def extract_subquestion_base_tag(q_num_str: str) -> str:
-                s = str(q_num_str).strip()
+                s = unicodedata.normalize("NFKC", str(q_num_str).strip())
                 m_cn = re.match(r'^([一二三四五六七八九十]+)', s)
                 if m_cn: return m_cn.group(1)
-                m_sub = re.match(r'^(\d+)[\-_(（]', s)
+                m_sub = re.match(r'^(\d+)[\-_(（.]', s)
                 if m_sub: return m_sub.group(1)
+                m_alpha = re.match(r'^(\d+)[a-zA-Z]$', s)
+                if m_alpha: return m_alpha.group(1)
                 return ""
 
             # 步驟一：第一輪掃描全卷，建立「題組錨定資源清單 (Anchor Pools)」
@@ -7142,12 +7373,7 @@ class ExamParser:
                         q['image_paths'] = merged_imgs
                         q['has_image'] = True
 
-                        # 刷新 PIL 緩衝
-                        fresh_pils = []
-                        for ip in merged_imgs:
-                            try: fresh_pils.append(Image.open(ip))
-                            except Exception: pass
-                        q['_cropped_pil_images'] = fresh_pils
+                        q['_cropped_pil_images'] = []
 
                     # 🚨 題幹冗餘引言自動剝離：若第一個子題把整個題組文章塞在 question_text 開頭，自動清洗！
                     clean_qt = q.get('question_text', '').strip()
@@ -7430,7 +7656,10 @@ class ExamParser:
                         "page_number": 1,
                         "shared_context": "",
                         "question_text": f"第 {qn} 題（詳見題目卷）",
-                        "options": matched_exp.get("options_analysis", []),
+                        "options": [
+                            {"key": o.get("key", ""), "value": "（請參見題目卷選項）"}
+                            for o in (matched_exp.get("options_analysis") or []) if o.get("key")
+                        ],
                         "answer": clean_ocr_answer_format(matched_exp.get("answer", "")),
                         "question_type": "單選題" if len(matched_exp.get("answer", "")) == 1 else "多選題",
                         "has_image": False,
@@ -7448,10 +7677,6 @@ class ExamParser:
                     GLOBAL_METRICS.record_question_completed(f"{qn}_{q.get('question_type','')}", is_newly_solved=False, status_msg=f"模考快車道裝配中 ({len(all_final_questions)}/{actual_total_q})")
                     continue
                             
-                # 🚨 詳解空洞檢測：若官方詳解本該題僅有一行標題或字數少於 35 字（如第 47、52 題），退回 Stage 2 大模型補齊名師推導！
-                raw_exp_body = matched_exp.get("explanation_text", "").strip() if matched_exp else ""
-                is_exp_too_trivial = len(raw_exp_body) < 35 or (raw_exp_body.startswith("內容：") and len(raw_exp_body.splitlines()) <= 2)
-
                 # 🚨 詳解空洞檢測：若官方詳解本該題僅有一行標題或字數少於 35 字（如第 47、52 題），退回 Stage 2 大模型補齊名師推導！
                 raw_exp_body = matched_exp.get("explanation_text", "").strip() if matched_exp else ""
                 is_exp_too_trivial = len(raw_exp_body) < 35 or (raw_exp_body.startswith("內容：") and len(raw_exp_body.splitlines()) <= 2)
@@ -8233,8 +8458,7 @@ class ExamParser:
 
                                         logging.info(f"🔄 {paper_tag} [重掃描完成] 第 {q_data['question_number']} 題準備重新解題。")
                                         error_critique = f"已完成重掃描修正與新圖補件。請重新解題。"
-                                        is_valid_passed = False 
-                                        item["recheck_count"] += 1
+                                        is_valid_passed = False
                                 finally:
                                     for img in ans_pil_imgs:
                                         try: img.close()
@@ -8340,9 +8564,12 @@ class ExamParser:
                                 update_subject_taxonomy(q_data.get("sub_subject", subject), q_data)
                                 all_final_questions.append(q_data)
                                 
-                                # 📊 即時更新網頁儀表板進度（實質新解題目計數 +1）
-                                GLOBAL_METRICS.record_new_solved_question()
-                                GLOBAL_METRICS.update_exam_progress(GLOBAL_METRICS.current_paper, len(all_final_questions), len(all_extracted_questions), "解題中...")
+                                # 📊 透過單一真理源更新進度，維持高水位 total 分母穩定
+                                GLOBAL_METRICS.record_question_completed(
+                                    f"{q_data.get('question_number')}_{q_data.get('question_type', '')}",
+                                    is_newly_solved=True,
+                                    status_msg="解題中..."
+                                )
                                 GLOBAL_METRICS.add_log(f"✅ 題號 {q_data['question_number']} 詳解與圖解通過審查！")
                                 
                             completed_indices.add(idx)
@@ -8493,11 +8720,13 @@ class ExamParser:
             if isinstance(obj, dict):
                 return {k: clean_paths(v) for k, v in obj.items()}
             if isinstance(obj, str):
-                if "./" in obj or "gsat_" in obj or "ast_" in obj:
-                    obj = obj.replace("\\", "/")
-                # 1. 執行原本的分隔符號轉換
+                is_file_path = (
+                    any(p in obj for p in ["./", ".\\", "images/", "images\\", "exam_database_output"])
+                    or obj.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".pdf"))
+                )
+                if is_file_path:
+                    return obj.replace("\\", "/")
                 obj = normalize_latex_delimiters(obj)
-                # 2. 🚨 執行新增的高階 LaTeX 語法錯誤清洗
                 obj = sanitize_latex_syntax(obj)
             return obj
 
@@ -8532,6 +8761,7 @@ class ExamParser:
         is_partial = (len(valid_solved_questions) < len(all_extracted_questions)) or (len(valid_solved_questions) < target_min) or has_empty_sols or has_stub_questions
         
         valid_solved_questions = clean_paths(valid_solved_questions)
+        valid_solved_questions = harmonize_group_shared_context(valid_solved_questions)
         for q in valid_solved_questions:
             q["academic_year"] = standard_academic_year
             q["exam_source"] = standard_exam_source
@@ -8619,19 +8849,21 @@ class ExamParser:
 
 # 4. 自動尋找檔案腳本 (自動化遍歷)
 # ==========================================
-def auto_find_exam_sets(directories: List[str]) -> List[dict]:
+def auto_find_exam_sets(directories: List[str], parser_instance=None) -> List[dict]:
     """
     🚨 [跨年度/學科/模擬考全自動強健對位匹配器 (全面適應真實網抓題庫檔名)]：
     1. 完整支援「公社科/公社/社會科/國綜/國寫/數A/數B/數甲/數乙」等全套科目簡稱。
     2. 智慧識別「與詳解/與解析/含解析/試題+解析/試題暨詳解」等二合一 PDF 檔。
-    3. 自動過濾「解答更正表/五標統計表/英聽」雜訊檔。
+    3. 自動過濾「解答更正表/五標統計表/英聽」雜訊檔，並透過 errata_cache.json 過濾已加載過之解答更正。
     4. 支援「全科共用詳解本 (如：自然組詳解.pdf、全科解答.pdf)」自動保底跨檔綁定！
     """
     exam_sets = []
+    active_parser = parser_instance or globals().get("parser")
+    errata_cache = load_errata_cache()
     
     SUBJECT_MAPPING = {
-        "國文": ["國文", "國綜", "國語文", "國文考科", "國文考科國綜", "國文科"],
         "國寫": ["國寫", "國語文寫作", "國文寫作", "寫作測驗", "國作"],
+        "國文": ["國文", "國綜", "國語文", "國文考科", "國文考科國綜", "國文科"],
         "英文": ["英文", "英語", "英文科", "英語科"],
         "數學甲": ["數學甲", "數甲", "數學甲考科", "高中數學甲"],
         "數學乙": ["數學乙", "數乙", "數學乙考科", "高中數學乙"],
@@ -8650,6 +8882,7 @@ def auto_find_exam_sets(directories: List[str]) -> List[dict]:
     }
 
     def parse_metadata(filename_clean: str, rel_dir_path: str = "") -> dict:
+        filename_clean = unicodedata.normalize("NFKC", filename_clean)
         # 0. 排除「英聽/聽力」以及純「解答更正/級距五標」雜訊
         if any(k in filename_clean for k in ["英聽", "聽力", "解答更正", "更正表", "級距", "五標", "統計圖", "統計表"]):
             return {"year": "未知年份", "exam_type": "IGNORE", "mock_tag": "", "school_name": "", "subject": "未知科目", "role": "ignore"}
@@ -8714,7 +8947,7 @@ def auto_find_exam_sets(directories: List[str]) -> List[dict]:
 
         # 4b. 若檔名完全沒寫科目（如 108_1_高二理_第一次段考.pdf），從資料夾層級 (dir_parts[1]) 提取
         if subject == "未知科目" and len(dir_parts) >= 2:
-            folder_subj = dir_parts[1]
+            folder_subj = unicodedata.normalize("NFKC", dir_parts[1])
             for official_name, aliases in SUBJECT_MAPPING.items():
                 if any(alias in folder_subj for alias in aliases):
                     subject = official_name
@@ -8855,15 +9088,17 @@ def auto_find_exam_sets(directories: List[str]) -> List[dict]:
             "is_compilation": is_compilation
         }
 
-    def extract_errata_from_pdf(errata_pdf_path: str):
+    def extract_errata_from_pdf(errata_pdf_path: str) -> bool:
         """從解答更正通知 PDF 中萃取官方勘誤表格（MinerU 高精排版優先 + AI 結構化輔助）"""
-        global GLOBAL_ERRATA_MAP
+        if active_parser is None:
+            logging.warning("⚠️ active_parser 尚未初始化，暫跳過勘誤解析。")
+            return False
         try:
             temp_dir = os.path.abspath(f"temp_mineru_errata_{uuid.uuid4().hex[:6]}").replace("\\", "/")
             os.makedirs(temp_dir, exist_ok=True)
             
             # 1. 開源庫優先：嘗試以 MinerU 或 pymupdf4llm 提取 Markdown (處理表格極佳)
-            md_text = parser.extract_via_mineru(errata_pdf_path, temp_dir)
+            md_text = active_parser.extract_via_mineru(errata_pdf_path, temp_dir)
             if not md_text:
                 try:
                     import pymupdf4llm
@@ -8932,7 +9167,7 @@ def auto_find_exam_sets(directories: List[str]) -> List[dict]:
                 【更正通知文本】：
                 {md_text}
                 """
-                res_err, _ = parser.ai_manager.generate_with_retry(
+                res_err, _ = active_parser.ai_manager.generate_with_retry(
                     contents=[prompt],
                     response_schema=VisualErrataPage,
                     temperature=0.0,
@@ -8940,37 +9175,45 @@ def auto_find_exam_sets(directories: List[str]) -> List[dict]:
                     enable_thinking=False,
                     task_desc="[勘誤表純文字解析]"
                 )
+                if not res_err:
+                    return False
 
                 # 🚨 異常熔斷保護：若單次抓出超過 8 題更正，100% 是把一般答案表抓進來了，拒絕寫入！
-                if res_err and len(res_err.get('items', [])) > 8:
+                if len(res_err.get('items', [])) > 8:
                     logging.warning(f"🛡️ [更正熔斷攔截] 更正數量異常暴增至 {len(res_err['items'])} 題！判定為誤抓全卷答案表，已強制拒絕載入，防止污染題庫！")
                 else:
                     process_ai_errata_response(res_err)
+                return True
                     
             # 3. 備援防線：若為純掃描圖且 MinerU 失敗，降級為視覺 OCR
             else:
                 logging.info(f"🔍 [更正通知視覺辨識] {os.path.basename(errata_pdf_path)} 啟動 Gemini 視覺 OCR...")
                 doc = fitz.open(errata_pdf_path)
+                any_ok = False
                 for p_idx in range(len(doc)):
                     pix = doc[p_idx].get_pixmap(dpi=200)
                     tmp_p = f"temp_errata_{p_idx}.png"
                     pix.save(tmp_p)
                     try:
                         with Image.open(tmp_p) as p_img:
-                            res_err, _ = parser.ai_manager.generate_with_retry(
+                            res_err, _ = active_parser.ai_manager.generate_with_retry(
                                 contents=["這是一份考試答案更正/勘誤通知，請提取更正的科目、題號與更正後答案：", p_img],
                                 response_schema=VisualErrataPage,
                                 temperature=0.0,
-                                preferred_model="gemini-3.5-flash", # 視覺任務用 flash
+                                preferred_model="gemini-3.5-flash",
                                 enable_thinking=False,
                                 task_desc="[勘誤表視覺解析]"
                             )
-                            process_ai_errata_response(res_err)
+                            if res_err:
+                                any_ok = True
+                                process_ai_errata_response(res_err)
                     finally:
                         if os.path.exists(tmp_p): os.remove(tmp_p)
                 doc.close()
+                return any_ok
         except Exception as e:
             logging.warning(f"讀取更正通知 {errata_pdf_path} 失敗: {e}")
+            return False
     
     for base_dir in directories:
         if not os.path.exists(base_dir):
@@ -8983,10 +9226,20 @@ def auto_find_exam_sets(directories: List[str]) -> List[dict]:
             
             rel_dir_path = os.path.relpath(root, base_dir) if base_dir in root else ""
             
-            # 優先掃描並載入更正通知 PDF
+            # 優先掃描並載入更正通知 PDF（自動過濾已加載過的勘誤檔）
             for f in pdf_files:
                 if any(k in f for k in ["更正通知", "解答更正", "更正表", "答案更正", "詳解更正", "詳解修正", "答案修正", "勘誤表", "勘誤", "疑義"]):
-                    extract_errata_from_pdf(os.path.join(root, f))
+                    err_path = os.path.join(root, f)
+                    fp = get_errata_file_fingerprint(err_path)
+                    if fp in errata_cache["processed_files"]:
+                        logging.info(f"⏭️ [過濾已加載更正] {f} 先前已解析並載入快取，本次跳過。")
+                        continue
+                    if extract_errata_from_pdf(err_path):
+                        errata_cache["processed_files"][fp] = {
+                            "file": f,
+                            "loaded_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        }
+                        save_errata_cache(errata_cache)
                     
             task_groups = {}
             global_answer_files = []
@@ -9200,20 +9453,30 @@ def process_single_ticket_rerun(ticket: dict, parser: ExamParser, target_dirs: L
     urgent_critique = f"\n🚨🚨【來自使用者/專家的重大修正指示】🚨🚨\n錯誤分類：{category}\n具體瑕疵：>>> {desc} <<<\n請務必採納此建議，揚棄先前的錯誤推導，以最高水準重新解析！\n"
     
     prompt = PROMPT_STAGE_2_INTRO.format(batch_size=1) + item_desc + urgent_critique + PROMPT_STAGE_2_MAIN.format(
+        current_taipei_time=get_current_taipei_time_str(),
         subject_rubric=q_rubric, q_answer=ans_label, topics=q_allowed.get('topics', []), technique=q_allowed.get('techniques', []),
         math_scope_instruction="", subject_specific_instruction=""
     )
     
     contents = [prompt]
-    for p in target_q.get('image_paths', []):
-        if os.path.exists(p): contents.append(Image.open(p))
-            
-    # 5. 呼叫頂級大模型進行深度重生
-    logging.info("🧠 正在調用旗艦大模型執行單題名師級解析重生...")
-    sol_batch, _ = parser.ai_manager.generate_with_retry(
-        contents=contents, response_schema=QuestionSolutionBatch,
-        temperature=0.2, preferred_model="gemini-4-hydrogen", enable_thinking=True, thinking_level="HIGH", task_desc=f"[工單旗艦重跑 {uid} (Gemini 4 Hydrogen)]"
-    )
+    opened_ticket_imgs = []
+    try:
+        for p in target_q.get('image_paths', []):
+            if os.path.exists(p):
+                im = Image.open(p)
+                opened_ticket_imgs.append(im)
+                contents.append(im)
+                
+        # 5. 呼叫頂級大模型進行深度重生
+        logging.info("🧠 正在調用旗艦大模型執行單題名師級解析重生...")
+        sol_batch, _ = parser.ai_manager.generate_with_retry(
+            contents=contents, response_schema=QuestionSolutionBatch,
+            temperature=0.2, preferred_model="gemini-4-hydrogen", enable_thinking=True, thinking_level="HIGH", task_desc=f"[工單旗艦重跑 {uid} (Gemini 4 Hydrogen)]"
+        )
+    finally:
+        for im in opened_ticket_imgs:
+            try: im.close()
+            except Exception: pass
     
     if sol_batch and 'solutions' in sol_batch and sol_batch['solutions']:
         sol = s2t_recursive(sol_batch['solutions'][0])
@@ -9283,6 +9546,8 @@ def execute_all_pending_tickets(parser: ExamParser, target_dirs: List[str], outp
 # 5. 執行進入點
 # ==========================================
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, handle_system_shutdown)
+    signal.signal(signal.SIGINT, handle_system_shutdown)
     # 將你的 Gemini API Keys 放入此處
     API_KEYS = load_api_keys('key.txt')
     if not API_KEYS:
@@ -9371,7 +9636,7 @@ if __name__ == "__main__":
         sys.exit(0)
     
     # 2. 跨 Run 繼承排程器：讀取先前進度，過濾未完成考卷，並實現 3:1 自適應交錯調度
-    raw_exam_tasks = auto_find_exam_sets(TARGET_DIRECTORIES)
+    raw_exam_tasks = auto_find_exam_sets(TARGET_DIRECTORIES, parser_instance=parser)
     logging.info(f"🔍 目錄中共有 {len(raw_exam_tasks)} 份試卷。正在過濾已完工試卷並載入排程狀態...")
 
     sched_state = load_scheduler_state()
@@ -9418,13 +9683,14 @@ if __name__ == "__main__":
             try:
                 with open(target_db, "r", encoding="utf-8") as jf:
                     db_items = json.load(jf)
-                    # 🚨 精準門檻：國寫永遠只有 2 大題，絕不可要求 15 題！
-                    if clean_s == "國寫":
-                        min_q = 2
-                    elif any(k in clean_s for k in ["數", "math"]):
-                        min_q = 8
-                    else:
-                        min_q = 15
+                    # 🚨 精準門檻：與 process_exam_paper 內部的 min_expected_q 完全對齊，防止殘卷被誤判跳過
+                    if any(k in clean_s for k in ["社會", "社考"]): min_q = 65
+                    elif any(k in clean_s for k in ["自然", "自考", "理綜"]): min_q = 60
+                    elif any(k in clean_s for k in ["英文", "英語"]): min_q = 45
+                    elif any(k in clean_s for k in ["國文", "國綜"]): min_q = 38
+                    elif clean_s == "國寫": min_q = 2
+                    elif any(k in clean_s for k in ["數", "math"]): min_q = 10
+                    else: min_q = 20
                     has_real_sols = all(len(str(q.get("detailed_solution", "")).strip()) >= 20 for q in db_items)
                     return len(db_items) >= min_q and has_real_sols
             except Exception: pass
@@ -9536,10 +9802,13 @@ if __name__ == "__main__":
             try:
                 with open(target_db, "r", encoding="utf-8") as jf:
                     db_items = json.load(jf)
-                    # 🚨 國寫僅有 2 題，精確適配門檻
-                    if clean_s == "國寫": min_q = 2
-                    elif any(k in clean_s for k in ["數", "math"]): min_q = 8
-                    else: min_q = 15
+                    if any(k in clean_s for k in ["社會", "社考"]): min_q = 65
+                    elif any(k in clean_s for k in ["自然", "自考", "理綜"]): min_q = 60
+                    elif any(k in clean_s for k in ["英文", "英語"]): min_q = 45
+                    elif any(k in clean_s for k in ["國文", "國綜"]): min_q = 38
+                    elif clean_s == "國寫": min_q = 2
+                    elif any(k in clean_s for k in ["數", "math"]): min_q = 10
+                    else: min_q = 20
                     if len(db_items) >= min_q:
                         pre_completed_count += 1
                         GLOBAL_METRICS.update_exam_progress(p_label, len(db_items), len(db_items), "✅ 100% 完工 (歷史存檔)")

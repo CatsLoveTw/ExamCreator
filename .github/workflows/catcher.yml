@@ -28,7 +28,7 @@ on:
         description: '🧹 【修復+續跑】先執行資料庫離線修復，再啟動 catcher.py 進行新題目解析'
         required: false
         type: boolean
-        default: false
+        default: true
       refresh_diagrams:
         description: '🔄 是否強制重繪所有 AI 圖解 (修復舊版中文豆腐塊與細長條變形)'
         required: false
@@ -303,10 +303,12 @@ jobs:
           # =========================================================================
           echo "🔄 正在從雲端增量同步並補足任何散裝、partial 檔案..."
           rclone copy gdrive:exam_database_output ./exam_database_output \
+            --exclude "_PURGED_*" --exclude "*.deleted" \
             --fast-list --transfers 4 --checkers 8 \
             --tpslimit 6 --tpslimit-burst 4 --drive-pacer-min-sleep 150ms \
             --retries 8 --low-level-retries 15 --retries-sleep 15s \
             --config rclone.conf -v || true
+          cp -f ./gdrive_workspace/errata_cache.json ./errata_cache.json 2>/dev/null || true
           
           # 4. 精準還原知識庫與狀態記憶庫
           cp -f ./gdrive_workspace/subject.json ./subject.json 2>/dev/null || true
@@ -319,7 +321,7 @@ jobs:
           if [ ! -f "./scheduler_state.json" ]; then echo "{\"mock_streak\": 0}" > ./scheduler_state.json; fi
 
       - name: 🛠️ 執行資料庫離線無損修復與重漏題仲裁
-        if: ${{ github.event.inputs.test_mineru_only != 'true' }}
+        if: ${{ github.event.inputs.test_mineru_only != 'true' && (github.event.inputs.repair_only == 'true' || github.event.inputs.run_repair_before_parse == 'true') }}
         run: |
           echo "=========================================================="
           echo "🚀 啟動 100+ 份試卷資料庫離線無損修復引擎 (Zero-API Cost)..."
@@ -398,7 +400,7 @@ jobs:
 
           sleep 2
 
-          echo "⚡ [第 1.2 階段] 合併單次上傳所有狀態記憶庫（避免 6 次獨立 copyto 觸發 429）..."
+          echo "⚡ [第 1.2 階段] 合併單次上傳所有狀態記憶庫（避免多次獨立 copyto 觸發 429）..."
           rclone copy . gdrive: \
             --include "subject.json" \
             --include "key_errors_summary.txt" \
@@ -406,6 +408,7 @@ jobs:
             --include "key_status.txt" \
             --include "telemetry_history.json" \
             --include "scheduler_state.json" \
+            --include "errata_cache.json" \
             --max-depth 1 \
             $RCLONE_SAFE -v || true
 
@@ -413,9 +416,14 @@ jobs:
 
           echo "📦 [第 1.5 階段] 正在將正式完成的 JSON 資料庫打包為高速單一壓縮檔 exam_databases.zip..."
           rm -f exam_databases.zip
-          find exam_database_output -name "*_database.json" ! -name "*_partial_database.json" ! -name "*_raw_extracted.json" | zip -q -1 exam_databases.zip -@
-          rclone copyto ./exam_databases.zip gdrive:exam_databases.zip $RCLONE_ZIP_SAFE -v || \
-            echo "⚠️ exam_databases.zip 暫遇 429 限流（散裝 JSON 已於第一階段安全備份），繼續執行後續步驟！"
+          DB_FILES=$(find exam_database_output -name "*_database.json" ! -name "*_partial_database.json" ! -name "*_raw_extracted.json" 2>/dev/null || true)
+          if [ -n "$DB_FILES" ]; then
+            echo "$DB_FILES" | zip -q -1 exam_databases.zip -@ || true
+            if [ -f "exam_databases.zip" ]; then
+              rclone copyto ./exam_databases.zip gdrive:exam_databases.zip $RCLONE_ZIP_SAFE -v || \
+                echo "⚠️ exam_databases.zip 暫遇 429 限流（散裝 JSON 已於第一階段安全備份），繼續執行後續步驟！"
+            fi
+          fi
 
           echo "🎉 [第一階段完成] JSON 資料庫已安全存入雲端！"
 
@@ -465,6 +473,9 @@ jobs:
 
           echo "🔄 [消除雲端同名副本] 正在檢測並合併重複同名檔案 (限時 90 秒防禦性熔斷)..."
           timeout 90s rclone dedupe newest gdrive:exam_database_output --fast-list --tpslimit 6 --config rclone.conf || true
+          if [ "$MOCK_REMOTE" = "gdrive_mock" ]; then
+            timeout 90s rclone dedupe newest gdrive_mock:exam_database_output/模擬考 --fast-list --tpslimit 6 --config rclone.conf || true
+          fi
           echo "✅ 雲端同名副本檢查完畢！"
 
           rm -f rclone.conf key.txt exam_images.zip mock_exam_images.zip exam_databases.zip

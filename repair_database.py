@@ -5,6 +5,8 @@ import os
 import re
 import json
 import logging
+import unicodedata
+from difflib import SequenceMatcher
 from typing import List, Dict, Any, Tuple, Set, Optional
 import fitz  # PyMuPDF
 from catcher import sanitize_latex_syntax
@@ -347,14 +349,10 @@ def clean_latex_corruptions(text: str) -> str:
     text = re.sub(r'\\?bar\{r\}ightarrow', r'\\rightarrow', text)
     text = re.sub(r'\\langle\s*([^>]+?)\s*angle', r'\\langle \1 \\rangle', text)
 
-    # 🚨 2. 安全救回缺失反斜線的 LaTeX 指令（使用 \b 邊界，嚴禁錯誤截斷詞根）
+    # 🚨 2. 安全救回破損 LaTeX（英文正常詞彙如 left, right, log, implies, iff 僅在 $...$ 內還原，防誤傷英文科）
     text = re.sub(r'(?<!\\)\brightarrow\b', r'\\rightarrow', text)
     text = re.sub(r'(?<!\\)\bightarrow\b', r'\\rightarrow', text)
-    text = re.sub(r'(?<!\\)\bimplies\b', r'\\implies', text)
-    text = re.sub(r'(?<!\\)\biff\b', r'\\iff', text)
     text = re.sub(r'\\?bsim\b', r'\\approx', text)
-    text = re.sub(r'(?<!\\)\bleft(?=[\(\[\{])', r'\\left', text)
-    text = re.sub(r'(?<!\\)\bright(?=[\)\]\}|\.])', r'\\right', text)
 
     # 🚨 3. 救回被破壞的 \infty 與矩陣換行
     text = re.sub(r'(?:\\in\s*){2,}\\infty', r'\\infty', text)
@@ -366,10 +364,20 @@ def clean_latex_corruptions(text: str) -> str:
     text = re.sub(r'\\([PQR])\b', r'\1', text)
     text = re.sub(r'\\z_([1-9])', r'z_\1', text)
 
-    # 救回 \log 變異字元與清除非法註解結尾
     text = re.sub(r'\\bar\{log\}', r'\\log', text)
-    text = re.sub(r'(?<!\\)\blog\b', r'\\log', text)
     text = re.sub(r'\\log_([0-9a-zA-Z])(?![0-9a-zA-Z{])', r'\\log_{\1}', text)
+
+    math_parts = re.split(r'(\$\$[\s\S]*?\$\$|\$[^$]*?\$)', text)
+    for idx in range(len(math_parts)):
+        if idx % 2 == 1:
+            seg = math_parts[idx]
+            seg = re.sub(r'(?<!\\)\bimplies\b', r'\\implies', seg)
+            seg = re.sub(r'(?<!\\)\biff\b', r'\\iff', seg)
+            seg = re.sub(r'(?<!\\)\bleft(?=[\(\[\{])', r'\\left', seg)
+            seg = re.sub(r'(?<!\\)\bright(?=[\)\]\}|\.])', r'\\right', seg)
+            seg = re.sub(r'(?<!\\)\blog\b', r'\\log', seg)
+            math_parts[idx] = seg
+    text = "".join(math_parts)
     text = re.sub(r'\$\$%', r'$$', text)
     text = re.sub(r'[\x0c]rac(?![a-zA-Z])', r'\\frac', text)
     text = re.sub(r'(?<=\$)rac(?=\{)', r'\\frac', text)
@@ -409,66 +417,247 @@ def clean_latex_corruptions(text: str) -> str:
 
     return text.strip()
 
+_ENG_LATEX_LEAK_KW = (
+    r'frac|sqrt|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|'
+    r'Delta|Omega|times|cdot|pm|le|ge|neq|approx|sim|in|notin|subset|'
+    r'cup|cap|vec|mathbf|text|log|ln|sin|cos|tan|cot|sec|csc|lim|infty|'
+    r'implies|iff|left|right'
+)
+
+def heal_corrupted_english_and_prose(q: dict, subject_hint: str = "") -> dict:
+    """
+    針對先前因 LaTeX 關鍵字誤補反斜線而受損的英文考卷（與各科一般英文敘述）進行全欄位無損還原：
+    1. 還原英文考科內被誤轉的 \\in, \\times, \\text, \\cup, \\sec, \\pm, \\implies, \\left, \\right 等
+    2. 拆開被誤包裹的 $\\times$, $\\pm$, $\\pi$ 等偽公式
+    3. 清除貨幣符號 ($500) 在句尾被誤補的孤立 $
+    """
+    sub = str(q.get("sub_subject", "") or subject_hint).strip()
+    exam_src = str(q.get("exam_source", "") or "")
+    is_english = (sub == "英文") or ("英文" in exam_src) or ("英文" in subject_hint)
+
+    def fix_text(txt: str) -> str:
+        if not isinstance(txt, str) or not txt:
+            return txt
+
+        if is_english:
+            # 1. 還原 \text{...} 誤包裹
+            txt = re.sub(r'\\text\{([^}]*)\}', r'\1', txt)
+            # 2. 拆開被 clean_latex_corruptions 誤包進 $...$ 的單詞 (如 3 $\times$ a week -> 3 times a week)
+            txt = re.sub(rf'\$\s*\\({_ENG_LATEX_LEAK_KW})\s*\$', r'\1', txt)
+            # 3. 剝除所有誤加在英文單字前的反斜線（保留 \rightarrow 等明確符號）
+            txt = re.sub(rf'\\({_ENG_LATEX_LEAK_KW})\b', r'\1', txt)
+            # 4. 清除因貨幣符號 ($500) 導致舊版在句尾誤補的 $
+            if re.search(r'\$\s*\d', txt) and re.search(r'[.!?。」』）a-zA-Z0-9]\s*\$$', txt):
+                if txt.count('$') % 2 == 0 or txt.count('$') % 2 == 1:
+                    cand = re.sub(r'\s*\$$', '', txt)
+                    # 僅當前方為單一貨幣符號而非成對公式時才移除尾端 $
+                    if "\\" not in cand:
+                        txt = cand
+            txt = re.sub(r' {2,}', ' ', txt)
+            return txt.strip()
+        else:
+            # 非英文考科：僅清理「數學環境 $...$ 之外」且明確屬於英文句子誤傷的片段
+            parts = re.split(r'(\$\$[\s\S]*?\$\$|\$[^$]*?\$)', txt)
+            for idx in range(len(parts)):
+                if idx % 2 == 0:
+                    seg = parts[idx]
+                    seg = re.sub(
+                        r'\\(in|cup|cap|times|implies|iff|sec|text|log|ln|sim|pm|pi|lim|sin|cos|tan|cot|le|ge|approx)\b(?=\s+[a-zA-Z]|[\.,;:?!)\]])',
+                        r'\1',
+                        seg
+                    )
+                    seg = re.sub(r'\\left(?=\s*\([a-zA-Z])', 'left', seg)
+                    seg = re.sub(r'(?<=[a-zA-Z])\s*\\right(?=[\)\.,;:?!])', lambda m: m.group(0).replace('\\right', 'right'), seg)
+                    parts[idx] = seg
+            return "".join(parts)
+
+    text_fields = [
+        "question_text", "shared_context", "detailed_solution", "question_analysis",
+        "solving_strategy", "options_analysis", "concept_review", "traps_and_warnings",
+        "advanced_supplement", "scoring_rubric", "difficulty_reason"
+    ]
+    for k in text_fields:
+        if isinstance(q.get(k), str):
+            q[k] = fix_text(q[k])
+        elif k == "options_analysis" and isinstance(q.get(k), list):
+            for item in q[k]:
+                if isinstance(item, dict) and isinstance(item.get("explanation"), str):
+                    item["explanation"] = fix_text(item["explanation"])
+
+    if isinstance(q.get("options"), list):
+        for opt in q["options"]:
+            if isinstance(opt, dict) and isinstance(opt.get("value"), str):
+                opt["value"] = fix_text(opt["value"])
+
+    return q
+
 def harmonize_group_shared_context(questions: List[dict]) -> List[dict]:
     """
-    題組 shared_context 全卷穿透歸一化引擎 (與 catcher.py 跨頁共享池 100% 同步)：
-    1. 支援『第28至32題為題組』區間範圍精確穿透
-    2. 支援『二(1)』、『15(a)』大題標籤穿透
-    3. 挑選字數最齊全、排版最完整的引言，全面同步至區間內的所有子題。
+    題組 shared_context 全卷統一歸一化引擎：
+    1. 支援全型/半型數字與各類破折號（第28至32題、第31至第35題、31、32題、31–35題、題組15-18）
+    2. 支援子題號前綴（一(1)/一(2)、19(1)/19(2)、19-1/19-2、19.1/19.2、19a/19b）
+    3. 支援內文相似度 Union-Find 聚類，確保同題組所有題目擁有 100% 字元一致的 shared_context
     """
+    if not questions:
+        return questions
+
+    def norm_sc_whitespace(text: str) -> str:
+        if not isinstance(text, str):
+            return ""
+        t = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+        lines = [re.sub(r'[ \t]+$', '', ln) for ln in t.split("\n")]
+        t = "\n".join(lines)
+        t = re.sub(r'\n{3,}', '\n\n', t)
+        return t
+
+    def strip_group_header_for_cmp(text: str) -> str:
+        t = unicodedata.normalize("NFKC", norm_sc_whitespace(text))
+        t = re.sub(
+            r'^(?:[【\[]\s*題組[^\n】\]]*[】\]]\s*|'
+            r'(?:請?閱讀以下?(?:短?文|文章|資料|對話|實驗|報導|詩詞)[^。\n]{0,30}[：:。\n]\s*)|'
+            r'(?:第\s*\d+\s*(?:至|到|~|～|-|–|—|、|及|與)\s*第?\s*\d+\s*小?題(?:為題組)?[：:。\n\s]*))',
+            '',
+            t
+        )
+        return re.sub(r'[^\w\u4e00-\u9fa5]', '', t)
+
     def extract_group_explicit_range(text: str):
-        if not text: return None
-        m = re.search(r'(?:第\s*)?(\d+)\s*(?:至|到|~|～|-)\s*(\d+)\s*題', text)
+        if not text:
+            return None
+        t = unicodedata.normalize("NFKC", text)
+        m = re.search(
+            r'(?:第\s*|題組\s*)?(\d{1,2})\s*(?:至|到|~|～|-|–|—|−)\s*(?:第\s*)?(\d{1,2})\s*小?題',
+            t
+        )
+        if not m:
+            m = re.search(
+                r'(?:題組|回答|第)\s*(\d{1,2})\s*(?:至|到|~|～|-|–|—|−)\s*(?:第\s*)?(\d{1,2})(?=\s*(?:為題組|題|小題|[)）\]】]|$))',
+                t
+            )
+        if not m:
+            m = re.search(r'(?:第\s*)?(\d{1,2})\s*[、,及與和]\s*(?:第\s*)?(\d{1,2})\s*小?題(?:為題組)?', t)
         if m:
             try:
                 s_n, e_n = int(m.group(1)), int(m.group(2))
-                if 1 <= s_n < e_n <= 90 and (e_n - s_n) <= 12:
+                if 1 <= s_n < e_n <= 90 and (e_n - s_n) <= 15:
                     return (s_n, e_n)
-            except Exception: pass
+            except Exception:
+                pass
         return None
 
     def extract_group_base_tag(q_num_str: str) -> str:
-        s = str(q_num_str).strip()
+        s = unicodedata.normalize("NFKC", str(q_num_str).strip())
         m_cn = re.match(r'^([一二三四五六七八九十]+)', s)
-        if m_cn: return m_cn.group(1)
-        m_sub = re.match(r'^(\d+)[\-_(（]', s)
-        if m_sub: return m_sub.group(1)
+        if m_cn:
+            return f"CN_{m_cn.group(1)}"
+        m_sub = re.match(r'^(\d+)[\-_(（.]', s)
+        if m_sub:
+            return f"SUB_{m_sub.group(1)}"
+        m_alpha_sub = re.match(r'^(\d+)[a-zA-Z]$', s)
+        if m_alpha_sub:
+            return f"SUB_{m_alpha_sub.group(1)}"
         return ""
 
-    anchor_pools = []
-    for q in questions:
-        sc = clean_latex_corruptions(str(q.get("shared_context", "")).strip())
-        qt = clean_latex_corruptions(str(q.get("question_text", "")).strip())
-        rng = extract_group_explicit_range(sc + " " + qt[:120])
-        base_tag = extract_group_base_tag(str(q.get("question_number", "")))
+    def extract_pure_int(q_num_str: str):
+        s = unicodedata.normalize("NFKC", str(q_num_str).strip())
+        m = re.match(r'^(\d+)$', s)
+        return int(m.group(1)) if m else None
 
-        if sc or rng or base_tag:
-            matched = None
-            for p in anchor_pools:
-                if rng and p.get("range") == rng: matched = p; break
-                if base_tag and p.get("base_tag") == base_tag: matched = p; break
+    n = len(questions)
+    parent = list(range(n))
 
-            if matched:
-                if len(sc) > len(matched["best_sc"]): matched["best_sc"] = sc
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    sc_list = [norm_sc_whitespace(str(q.get("shared_context", "") or "")) for q in questions]
+    fp_list = [strip_group_header_for_cmp(sc) for sc in sc_list]
+    rng_list = [
+        extract_group_explicit_range(sc_list[i] + "\n" + str(questions[i].get("question_text", ""))[:160])
+        for i in range(n)
+    ]
+    tag_list = [extract_group_base_tag(questions[i].get("question_number", "")) for i in range(n)]
+    num_list = [extract_pure_int(questions[i].get("question_number", "")) for i in range(n)]
+
+    # 1. 明確題號區間合併
+    for i in range(n):
+        rng = rng_list[i]
+        if rng and sc_list[i]:
+            for j in range(n):
+                if i == j:
+                    continue
+                if num_list[j] is not None and rng[0] <= num_list[j] <= rng[1]:
+                    union(i, j)
+                elif rng_list[j] == rng:
+                    union(i, j)
+
+    # 2. 子題大題前綴合併
+    tag_first_idx = {}
+    for i in range(n):
+        t = tag_list[i]
+        if t:
+            if t in tag_first_idx:
+                union(tag_first_idx[t], i)
             else:
-                anchor_pools.append({"range": rng, "base_tag": base_tag, "best_sc": sc})
+                tag_first_idx[t] = i
 
-    # 全卷穿透回填
-    for q in questions:
-        qn_str = str(q.get("question_number", "")).strip()
-        target = None
-        for p in anchor_pools:
-            rng = p.get("range")
-            base_tag = p.get("base_tag")
-            if rng:
-                digits = re.findall(r'^\d+$', qn_str)
-                if digits and rng[0] <= int(digits[0]) <= rng[1]:
-                    target = p; break
-            if base_tag and extract_group_base_tag(qn_str) == base_tag:
-                target = p; break
+    # 3. 內文相似度自動聚類（解決無明確題號標記或跨批次略有微差的情況）
+    for i in range(n):
+        if len(fp_list[i]) < 20:
+            continue
+        for j in range(i + 1, n):
+            if len(fp_list[j]) < 20 or find(i) == find(j):
+                continue
+            if num_list[i] is not None and num_list[j] is not None and abs(num_list[i] - num_list[j]) > 10:
+                continue
+            if abs(i - j) > 10:
+                continue
 
-        if target and target["best_sc"]:
-            q["shared_context"] = target["best_sc"]
+            a, b = fp_list[i], fp_list[j]
+            shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+            is_similar = (
+                shorter == longer
+                or (len(shorter) >= 25 and shorter in longer and (len(shorter) / len(longer)) >= 0.65)
+                or (SequenceMatcher(None, a[:600], b[:600]).ratio() >= 0.78)
+            )
+            if is_similar:
+                union(i, j)
+
+    # 4. 每個群組指派完全一致的 canonical shared_context
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    for idxs in groups.values():
+        if len(idxs) <= 1:
+            if sc_list[idxs[0]]:
+                questions[idxs[0]]["shared_context"] = sc_list[idxs[0]]
+            continue
+
+        candidates = [sc_list[i] for i in idxs if sc_list[i]]
+        if not candidates:
+            continue
+
+        def score_sc(s: str) -> tuple:
+            penalty = 1 if any(bad in s[:30] for bad in ["（續", "(續", "續前"]) else 0
+            return (-penalty, len(s))
+
+        canonical_sc = max(candidates, key=score_sc)
+
+        for i in idxs:
+            questions[i]["shared_context"] = canonical_sc
+            qt = str(questions[i].get("question_text", "") or "").strip()
+            if len(canonical_sc) >= 40 and len(qt) > len(canonical_sc) and qt.startswith(canonical_sc[:40]):
+                stripped_qt = qt[len(canonical_sc):].strip()
+                if len(stripped_qt) >= 5:
+                    questions[i]["question_text"] = stripped_qt
 
     return questions
 
@@ -764,17 +953,17 @@ def is_valid_question_strict(q: dict, max_allowed_q: int, physical_q_set: Set[st
         return True
 
     # 🚨【純數字題號安全裁決】：自然科與社會科強制以大考綜合卷規格（72~75題）為天花板
-        digits = re.findall(r'^\d+$', q_num_raw)
-        if digits:
-            val = int(digits[0])
-            if expected_subject in ["自然", "社會"] or any(k in exam_tag for k in ["自然", "社會"]):
-                ceiling = 75
-            else:
-                ceiling = max_allowed_q if max_allowed_q > 0 else STANDARD_MAX_QUESTIONS.get(expected_subject, 40)
-            
-            # 允許 +3 題的合理結構偏差
-            if ceiling > 0 and val > (ceiling + 3):
-                return False
+    digits = re.findall(r'^\d+$', q_num_raw)
+    if digits:
+        val = int(digits[0])
+        if expected_subject in ["自然", "社會"] or any(k in exam_tag for k in ["自然", "社會"]):
+            ceiling = 75
+        else:
+            ceiling = max_allowed_q if max_allowed_q > 0 else STANDARD_MAX_QUESTIONS.get(expected_subject, 40)
+        
+        # 允許 +3 題的合理結構偏差
+        if ceiling > 0 and val > (ceiling + 3):
+            return False
 
     # 跨科污染檢驗（生物卷裡的數學/物理題）
     if is_cross_subject_contamination(q, expected_subject):
@@ -853,8 +1042,9 @@ def quarantine_and_purge_corrupted_mocks() -> Tuple[int, int]:
             should_purge = False
             purge_reason = ""
 
-            # 🚨 自動攔截清理：模考檔名若夾帶「_理組_」或「_高三_」舊版命名污染，強制判定為銷毀重跑！
-            if is_mock_or_school and any(bad in clean_f for bad in ["_理組_", "_文組_", "_高三_", "_高二_"]):
+            # 🚨 自動攔截清理：僅限「模擬考」夾帶舊版「_理組_/_文組_/_高三_/_高二_」污染時清理（學校定期考需保留年級與組別）
+            is_school_exam = "學校定期考" in root or any(k in clean_f for k in ["定期考", "段考", "期中考", "期末考", "月考"])
+            if is_mock_or_school and not is_school_exam and any(bad in clean_f for bad in ["_理組_", "_文組_", "_高三_", "_高二_"]):
                 should_purge = True
                 purge_reason = "含有已淘汰之『理組/文組/高三』污染標籤，強制清理重跑"
 
@@ -1053,14 +1243,10 @@ def reconcile_and_merge_database_pair(db_path: str, partial_path: str, raw_path:
     merged_list = list(merged_map.values())
     stats["merged"] = len(merged_list)
 
-    # 🚨 1. 執行題型扶正（無選項的「混合題」修正為「簡答題」）
     merged_list = heal_question_types(merged_list)
-    # 🚨 2. 執行題組 shared_context 強制歸一化
-    merged_list = harmonize_group_shared_context(merged_list)
     
-    # 🚨 3. 執行分類清洗、深度 LaTeX 清理，並補齊 exam_type / exam_category
+    # 🚨 執行分類清洗、深度 LaTeX 清理與英文誤傷還原
     for q in merged_list:
-        # 若題目原本未標註 exam_type，依據考卷標籤自動補齊
         if not q.get("exam_type"):
             if "學測" in exam_tag and "模" not in exam_tag:
                 q["exam_type"] = "GSAT"
@@ -1083,11 +1269,16 @@ def reconcile_and_merge_database_pair(db_path: str, partial_path: str, raw_path:
         q["topic_categories"] = list(dict.fromkeys(cats)) if cats else [main_cat]
         q["topic_category"] = q["topic_categories"][0]
         
-        for k in ["question_text", "detailed_solution", "question_analysis", "solving_strategy", "scoring_rubric", "concept_review", "traps_and_warnings", "shared_context"]:
-            if k in q: 
-                q[k] = clean_latex_corruptions(q[k])
-                # 🚀 雙重修復：套用括號自動閉合與 KaTeX 語法修復
-                q[k] = sanitize_latex_syntax(q[k])
+        is_eng_q = (str(q.get("sub_subject", "")).strip() == "英文") or (expected_subject == "英文")
+        if not is_eng_q:
+            for k in ["question_text", "detailed_solution", "question_analysis", "solving_strategy", "scoring_rubric", "concept_review", "traps_and_warnings", "shared_context"]:
+                if k in q:
+                    q[k] = clean_latex_corruptions(q[k])
+                    q[k] = sanitize_latex_syntax(q[k])
+        heal_corrupted_english_and_prose(q, expected_subject)
+
+    # 🚨 所有文字清洗完成後才執行題組 shared_context 歸一化，保證 100% 字元一致
+    merged_list = harmonize_group_shared_context(merged_list)
 
     def safe_sort(x):
         try: p = int(x.get("page_number", 1))
@@ -1206,7 +1397,7 @@ def run_database_repair_suite():
                 mock_tag = ""
                 school_name = ""
                 if e_type == "SCHOOL":
-                    sch_match = re.search(r'([\u4e00-\u9fa5]{2,8}(?:高級中學|高中|女中|中學|實驗中學|高職|附中))', clean_name + root)
+                    sch_match = re.search(r'([\u4e00-\u9fa5]{2,15}(?:高級中學|高中|女中|中學|實驗中學|高職|附中))', clean_name + root)
                     cand_sch = sch_match.group(1) if sch_match else ""
                     if cand_sch and not any(k in cand_sch for k in ["學年度", "學期", "全國", "公私立", "全區", "聯合", "模擬"]):
                         school_name = cand_sch
@@ -1471,9 +1662,8 @@ def run_database_repair_suite():
 
         merged_list = list(merged_map.values())
 
-        # 🚨 1. 執行題型扶正與題組 shared_context 歸一化
+        # 🚨 1. 執行題型扶正（shared_context 歸一化移至下方所有文字清洗之後執行，確保 100% 字元一致）
         merged_list = heal_question_types(merged_list)
-        merged_list = harmonize_group_shared_context(merged_list)
 
         # 🚨 2. 全面統一 metadata，並對題目各欄位（sub_subject、考點、技巧、擠壓答案）進行深度洗滌
         for q in merged_list:
@@ -1520,9 +1710,17 @@ def run_database_repair_suite():
                 q["official_answer"] = clean_fixed_ans
                 q["derived_answer"] = clean_fixed_ans
 
-            for k in ["question_text", "detailed_solution", "question_analysis", "solving_strategy", "scoring_rubric", "concept_review", "traps_and_warnings", "shared_context"]:
-                if k in q: q[k] = clean_latex_corruptions(q[k])
+            is_eng_q = (cur_sub == "英文") or (clean_sub == "英文")
+            if not is_eng_q:
+                for k in ["question_text", "detailed_solution", "question_analysis", "solving_strategy", "scoring_rubric", "concept_review", "traps_and_warnings", "shared_context"]:
+                    if k in q:
+                        q[k] = clean_latex_corruptions(q[k])
+                        q[k] = sanitize_latex_syntax(q[k])
+            heal_corrupted_english_and_prose(q, clean_sub)
                     
+        # 🚨 2. 在所有清洗與還原完成後，統一全卷題組的 shared_context，保證字元 100% 一致
+        merged_list = harmonize_group_shared_context(merged_list)
+
         def safe_sort(x):
             try: p = int(x.get("page_number", 1))
             except: p = 1
@@ -1549,9 +1747,7 @@ def run_database_repair_suite():
         else:
             r_min, _ = EXAM_REASONABLE_RANGES.get(clean_sub, (12, 50))
 
-        # 🚨 雙向護城河判決：
-        # 1. 絕對不允許低迷的誤掃數值 (如英文誤掃成 7 題) 放行不完整的殘卷 ➔ 必須 >= r_min！
-        # 2. 對數甲/數乙/化學，絕不允許畫卡格號或週期表灌水出的 max_pdf_q 誤殺已達 r_min 的完整真題！
+        # 🚨 雙向護城河判決（移除重複覆蓋邏輯，確保最小合理題數與數甲/乙/化學保護生效）：
         if clean_sub in ["數學甲", "數學乙", "化學"]:
             display_threshold = r_min
             is_complete = (current_count >= r_min)
@@ -1559,15 +1755,6 @@ def run_database_repair_suite():
             target_threshold = max(r_min, int(max_pdf_q * 0.90))
             is_complete = (current_count >= target_threshold)
             display_threshold = target_threshold
-        else:
-            is_complete = (current_count >= r_min)
-            display_threshold = r_min
-        # 🚨【保留 raw 快取以利增量補缺】：絕對不刪除 raw_extracted.json！保留現有題目，下次讓 catcher.py 增量補漏！
-        # 實體掃描門檻判定：若實體掃描出的真實總題數存在，只要當前收錄 >= 實體題數的 92%，判定為 100% 完工！
-        if max_pdf_q > 0:
-            target_threshold = max_pdf_q
-            is_complete = (current_count >= min(max_pdf_q, max(12, int(max_pdf_q * 0.92))))
-            display_threshold = max_pdf_q
         else:
             is_complete = (current_count >= r_min)
             display_threshold = r_min
