@@ -715,44 +715,106 @@ def heal_residual_json_defects(q: dict) -> dict:
         if any(bad in det_sol for bad in ["算錯了", "等一下，", "重算一次"]):
             logging.warning(f"⚠️ [詳解純淨度提示] 題號 {q_num} 內文殘留 AI 試錯口吻，建議列入單題重寫。")
 
-    # 3. 修復單選題 answer / official_answer 為無效值（例如 "23" 對應選項 4 "2:3"）
-    if q_type == "單選題" and opts:
+    # 3. 選擇題答案校正與多選誤標搶救（區分「多選誤標為單選」與「單選值誤讀如 23->4」）
+    if q_type in ["單選題", "多選題"] and opts:
         opt_keys = [str(o.get("key", "")).strip().upper() for o in opts if str(o.get("key", "")).strip()]
         cur_a = str(q.get("answer", "")).strip().upper()
-        if opt_keys and cur_a not in opt_keys:
-            repaired_key = ""
-            # 3a. 從詳解結尾找「正確選項為：(4)」
-            m_sol_k = re.search(r'正確選項為[：:\s]*\(?([A-Ga-g1-9])\)?', det_sol)
-            if m_sol_k and m_sol_k.group(1).upper() in opt_keys:
-                repaired_key = m_sol_k.group(1).upper()
-            # 3b. 從 options_analysis 找唯一標記為正確的選項
-            if not repaired_key and isinstance(q.get("options_analysis"), str):
-                hits = []
-                for ln in q["options_analysis"].splitlines():
-                    m_ln = re.match(r'^\s*[-*]?\s*\*\*\(([A-Za-z0-9])\)\*\*\s*(.+)$', ln)
-                    if m_ln and ("正確" in m_ln.group(2) and "錯誤" not in m_ln.group(2) and "不正確" not in m_ln.group(2)):
-                        if m_ln.group(1).upper() in opt_keys:
-                            hits.append(m_ln.group(1).upper())
-                if len(hits) == 1:
-                    repaired_key = hits[0]
-            # 3c. 用 "23" 反查選項 value（如 "2:3"）
-            if not repaired_key:
-                ans_norm = re.sub(r'[^A-Za-z0-9]', '', cur_a).lower()
-                val_hits = [
-                    str(o.get("key", "")).strip().upper()
-                    for o in opts
-                    if ans_norm and re.sub(r'[^A-Za-z0-9]', '', str(o.get("value", ""))).lower() == ans_norm
-                ]
-                if len(val_hits) == 1:
-                    repaired_key = val_hits[0]
 
-            if repaired_key:
-                q["answer"] = repaired_key
-                q["official_answer"] = repaired_key
-                q["derived_answer"] = repaired_key
+        # 抽出詳解結尾所有括號結論，例如「正確選項為：(B)(D)」-> ['B', 'D']
+        m_sol_block = re.search(r'(?:正確選項為|故(?:本題)?選)[：:\s]*((?:[（\(][A-Ga-g1-9][）\)]\s*)+)', det_sol)
+        sol_keys = []
+        if m_sol_block:
+            sol_keys = list(dict.fromkeys(
+                k.upper() for k in re.findall(r'[A-Ga-g1-9]', m_sol_block.group(1)) if k.upper() in opt_keys
+            ))
+
+        # 抽出 options_analysis 中所有標記為正確的選項
+        oa_hits = []
+        if isinstance(q.get("options_analysis"), str):
+            for ln in q["options_analysis"].splitlines():
+                m_ln = re.match(r'^\s*[-*]?\s*\*\*\(([A-Za-z0-9])\)\*\*\s*(.+)$', ln)
+                if m_ln and ("正確" in m_ln.group(2) and "錯誤" not in m_ln.group(2) and "不正確" not in m_ln.group(2)):
+                    if m_ln.group(1).upper() in opt_keys:
+                        oa_hits.append(m_ln.group(1).upper())
+            oa_hits = list(dict.fromkeys(oa_hits))
+
+        # 3-0. 搶救先前已被截斷為單一字元的多選題（詳解結尾仍明確寫出 >=2 個正確選項）
+        if (
+            q_type == "單選題"
+            and len(sol_keys) >= 2
+            and not q.get("has_answer_discrepancy")
+            and "官方原始答案為" not in det_sol
+            and (not cur_a or cur_a in sol_keys or all(c in sol_keys for c in re.findall(r'[A-Za-z0-9]', cur_a)))
+        ):
+            restored_multi = "".join(sorted(sol_keys))
+            q["question_type"] = "多選題"
+            q_type = "多選題"
+            q["answer"] = restored_multi
+            q["official_answer"] = restored_multi
+            q["derived_answer"] = restored_multi
+            q["has_answer_discrepancy"] = False
+            q["discrepancy_reason"] = ""
+            logging.info(f"🔄 [多選題搶救還原] 題號 {q_num} 依詳解結論還原為多選題 '{restored_multi}' (原為 '{cur_a}')")
+
+        elif q_type == "單選題" and opt_keys and cur_a not in opt_keys:
+            # 反查 cur_a 是否其實等於某個選項的內容文字（如 "23" 對應選項 4 的 "2:3"）
+            ans_norm = re.sub(r'[^A-Za-z0-9]', '', cur_a).lower()
+            val_hits = [
+                str(o.get("key", "")).strip().upper()
+                for o in opts
+                if ans_norm and re.sub(r'[^A-Za-z0-9]', '', str(o.get("value", ""))).lower() == ans_norm
+            ]
+
+            # 檢查 cur_a 是否為帶選項前綴文字如 "(D) 宋代"、"【E】"
+            m_prefix_opt = re.match(r'^[（\(【]\s*([A-Ga-g1-9])\s*[）\)】]', cur_a)
+
+            # 檢查 cur_a 是否本身為「純多選組合」（例如 'BD'、'2,3,5'、'1,3'、'36CE'）且不是單一選項值、也不是單解結論
+            tokens_in_cur = list(dict.fromkeys(c for c in re.findall(r'[A-Za-z0-9]', cur_a) if c in opt_keys))
+            is_true_multi_cur = (
+                len(tokens_in_cur) >= 2
+                and not m_prefix_opt
+                and len(val_hits) != 1
+                and len(sol_keys) != 1
+                and len(oa_hits) != 1
+                and "或" not in cur_a
+                and (
+                    "," in cur_a
+                    or all(c in opt_keys for c in re.findall(r'[A-Za-z0-9]', cur_a))
+                    or (all(k.isalpha() for k in opt_keys) and len([c for c in re.findall(r'[A-Za-z]', cur_a) if c in opt_keys]) >= 2)
+                )
+            )
+
+            if is_true_multi_cur:
+                fixed_multi = "".join(sorted(tokens_in_cur))
+                q["question_type"] = "多選題"
+                q_type = "多選題"
+                q["answer"] = fixed_multi
+                q["official_answer"] = fixed_multi
+                q["derived_answer"] = fixed_multi
                 q["has_answer_discrepancy"] = False
                 q["discrepancy_reason"] = ""
-                logging.info(f"🩹 [單選答案校正] 題號 {q_num} 無效答案 '{cur_a}' 已反查修正為選項 '{repaired_key}'")
+                logging.info(f"🔄 [多選題型修正] 題號 {q_num} 答案 '{cur_a}' 實為多選組合，已校正為多選題 '{fixed_multi}'")
+            else:
+                repaired_key = ""
+                if m_prefix_opt and m_prefix_opt.group(1).upper() in opt_keys:
+                    repaired_key = m_prefix_opt.group(1).upper()
+                elif len(sol_keys) == 1:
+                    repaired_key = sol_keys[0]
+                elif len(oa_hits) == 1:
+                    repaired_key = oa_hits[0]
+                elif len(val_hits) == 1:
+                    repaired_key = val_hits[0]
+                elif len(tokens_in_cur) == 1 and "或" not in cur_a:
+                    # 僅剩唯一合法選項 key（如 A~E 題出現 '12A' / '14E'）
+                    repaired_key = tokens_in_cur[0]
+
+                if repaired_key:
+                    q["answer"] = repaired_key
+                    q["official_answer"] = repaired_key
+                    q["derived_answer"] = repaired_key
+                    q["has_answer_discrepancy"] = False
+                    q["discrepancy_reason"] = ""
+                    logging.info(f"🩹 [單選答案校正] 題號 {q_num} 無效答案 '{cur_a}' 已反查修正為選項 '{repaired_key}'")
 
     # 4. 修復「簡答/選填/無選項題」結尾出現錯亂的「正確選項為：(7)(7) / (F)(A)(C)...」
     if q_type in ["簡答題", "選填題", "繪圖作圖題"] or len(opts) == 0:
@@ -773,7 +835,7 @@ def heal_residual_json_defects(q: dict) -> dict:
                     det_sol += f"\n\n**綜上所述，本題正確答案為：** {disp}"
             logging.info(f"🩹 [結尾錯亂修復] 題號 {q_num} ({q_type}) 已清除錯誤的選擇題結尾標籤")
 
-    # 5. 修復選填題 derived_answer 與結尾畫卡答案矛盾（如算出 17 卻印 2,8）
+    # 5. 修復選填題 derived_answer 與結尾畫卡答案矛盾（改用 lambda 避免 \sqrt/\sin 等反斜線觸發 bad escape）
     if q_type == "選填題" and q.get("derived_answer") and q.get("official_answer"):
         der_raw = str(q["derived_answer"]).strip()
         off_raw = str(q["official_answer"]).strip()
@@ -782,9 +844,10 @@ def heal_residual_json_defects(q: dict) -> dict:
         if der_n and off_n and der_n != off_n:
             q["has_answer_discrepancy"] = True
             q["discrepancy_reason"] = f"學理推導答案為【{der_raw}】，與原卷標示【{off_raw}】不一致（疑為解答卷錯位或印刷瑕疵）。"
+            replacement_tail = f"\n\n**綜上所述，本題學理推導之選填答案為：{der_raw}（官方原始紀錄為：{off_raw}，詳見疑義說明）**"
             det_sol = re.sub(
                 r'\n*\*\*綜上所述[，,]\s*本題選填題各畫卡格答案為：[^\n]+\*\*',
-                f"\n\n**綜上所述，本題學理推導之選填答案為：{der_raw}（官方原始紀錄為：{off_raw}，詳見疑義說明）**",
+                lambda _m: replacement_tail,
                 det_sol
             )
 

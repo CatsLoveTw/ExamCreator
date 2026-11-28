@@ -823,10 +823,16 @@ def pre_validate_format(q_data: dict, sol_data: dict):
                 if len(matched_by_val) == 1:
                     q_data["answer"] = matched_by_val[0]
                 else:
-                    isolated = re.findall(r'(?<![A-Za-z0-9])([A-Za-z0-9])(?![A-Za-z0-9])', ans_str)
-                    filtered = [c.upper() for c in isolated if c.upper() in upper_keys]
-                    if len(filtered) == 1:
-                        q_data["answer"] = filtered[0]
+                    raw_tokens = re.findall(r'[A-Za-z0-9]', ans_str)
+                    valid_multi = list(dict.fromkeys(c.upper() for c in raw_tokens if c.upper() in upper_keys))
+                    if len(valid_multi) >= 2 and ("," in ans_str or all(c.upper() in upper_keys for c in raw_tokens)):
+                        q_data["question_type"] = "多選題"
+                        q_data["answer"] = "".join(sorted(valid_multi))
+                    else:
+                        isolated = re.findall(r'(?<![A-Za-z0-9])([A-Za-z0-9])(?![A-Za-z0-9])', ans_str)
+                        filtered = [c.upper() for c in isolated if c.upper() in upper_keys]
+                        if len(filtered) == 1:
+                            q_data["answer"] = filtered[0]
             else:
                 isolated = re.findall(r'(?<![A-Za-z0-9])([A-Za-z0-9])(?![A-Za-z0-9])', ans_str)
                 filtered = [c.upper() for c in isolated if c.upper() in upper_keys]
