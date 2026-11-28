@@ -932,11 +932,18 @@ def record_completed_exam_to_scheduler(exam_type: str):
         except Exception as e:
             logging.error(f"寫入 {SCHEDULER_STATE_FILE} 失敗: {e}")
 
+def atomic_json_dump(target_path: str, data_obj):
+    """原子化 JSON 寫入：先寫入 .tmp 再 os.replace，避免高併發或突發 SIGTERM 導致檔案寫到一半損毀"""
+    os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
+    tmp_path = f"{target_path}.{threading.get_ident()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data_obj, f, ensure_ascii=False, indent=4)
+    os.replace(tmp_path, target_path)
+
 def save_partial_progress_immediately(partial_json_path: str, questions_list: list):
-    """每當有題目成功通過驗證，立刻將記憶體中的最新進度安全寫入硬碟（具備全域執行緒安全鎖與快照重試）"""
+    """每當有題目成功通過驗證，立刻將記憶體中的最新進度原子化寫入硬碟"""
     with PARTIAL_SAVE_LOCK:
         try:
-            # 🚨 嘗試安全快照拷貝，徹底消除多線程併發時的 RuntimeError: list changed size during iteration
             snapshot_list = None
             for _ in range(3):
                 try:
@@ -948,17 +955,13 @@ def save_partial_progress_immediately(partial_json_path: str, questions_list: li
                 return
 
             valid_qs = [q for q in snapshot_list if is_valid_solution(q.get("detailed_solution"))]
-            
-            # 深拷貝並剔除不可序列化的 PIL 影像物件
             clean_qs = []
             for q in valid_qs:
                 q_copy = dict(q)
                 q_copy.pop('_cropped_pil_images', None)
                 clean_qs.append(q_copy)
-                
-            # 寫入實體暫存檔
-            with open(partial_json_path, "w", encoding="utf-8") as f:
-                json.dump(clean_qs, f, ensure_ascii=False, indent=4)
+
+            atomic_json_dump(partial_json_path, clean_qs)
             logging.info(f"💾 [即時落盤] 已自動將當前 {len(clean_qs)} 題最新進度寫入實體暫存檔：{os.path.basename(partial_json_path)}")
         except Exception as e:
             logging.error(f"⚠️ 即時存檔失敗: {e}")
@@ -1622,6 +1625,7 @@ class FreeTierKey:
         self.model_cooldowns: Dict[str, float] = {}
         self.model_last_request: Dict[str, float] = {}
         self.model_request_times: Dict[str, List[float]] = {}
+        self.model_consecutive_429s: Dict[str, int] = {}
         self.token_usage = []
         self.daily_request_count = 0
         self.limit_rpd = 1500
@@ -1706,21 +1710,21 @@ class FreeTierKey:
         if current_time < self.model_cooldowns.get(model, 0.0):
             return False
             
-        # 2. 針對該模型的物理防衝撞間隔（Flash-Lite 3秒，Flash 4.2秒，安全合規 QPS）
-        min_interval = 3 if "lite" in model else 4.2
+        # 2. 針對該模型的安全防衝撞間隔（留足安全餘裕避免觸發 Google 風控）
+        min_interval = 3.2 if "lite" in model else 4.8
         if (current_time - self.model_last_request.get(model, 0.0)) < min_interval:
             return False
             
-        # 🚨 3. 同一 Key 跨模型通用防抖動：該 Key 上一次無論發給誰，至少間隔 0.4 秒
-        if (current_time - getattr(self, "last_global_request_time", 0.0)) < 0.4:
+        # 🚨 3. 同一 Key 跨模型通用防抖動：至少間隔 1.2 秒，防止同專案同帳戶瞬間多線程暴衝
+        if (current_time - getattr(self, "last_global_request_time", 0.0)) < 1.2:
             return False
             
-        # 3. 該模型的 60 秒滑動視窗 RPM 檢查
+        # 4. 保守的 60 秒滑動視窗 RPM 上限（預留 20% 安全緩衝）
         if model not in self.model_request_times:
             self.model_request_times[model] = []
         self.model_request_times[model] = [t for t in self.model_request_times[model] if current_time - t <= 60.5]
         
-        limit_rpm = 28 if "lite" in model else 14
+        limit_rpm = 24 if "lite" in model else 12
         if len(self.model_request_times[model]) >= limit_rpm:
             return False
             
@@ -1739,10 +1743,15 @@ class FreeTierKey:
             self.mark_rpd_exhausted()
 
     def mark_model_rate_limited(self, model: str, cooldown_seconds: float = 40.0):
-        """🚨 精確鎖定模型，並加入 Jitter 避免 34 把 Key 同時解鎖造成次生 429 暴擊"""
-        
-        jitter = random.uniform(5.0, 25.0)  # 動態錯開 5~25 秒
-        self.model_cooldowns[model] = time.time() + cooldown_seconds + jitter
+        """🚨 精確鎖定模型＋指數退避＋Jitter，避免反覆撞擊已受限的金鑰或專案"""
+        streak = self.model_consecutive_429s.get(model, 0) + 1
+        self.model_consecutive_429s[model] = streak
+        scaled_cd = min(240.0, cooldown_seconds * (1.8 ** min(streak - 1, 3)))
+        jitter = random.uniform(6.0, 24.0)
+        self.model_cooldowns[model] = time.time() + scaled_cd + jitter
+
+    def reset_model_rate_limit_streak(self, model: str):
+        self.model_consecutive_429s[model] = 0
 
     def mark_rpd_exhausted(self, model: Optional[str] = None):
         """標記模型耗盡。若未指定模型則標記為全域限制"""
@@ -2821,6 +2830,8 @@ class GeminiFreeTierManager:
         proxy_env = os.environ.get("GEMINI_PROXY_URL", "").strip()
         self.proxies = [p.strip() for p in proxy_env.split(",") if p.strip()]
         self.proxy_idx = 0
+        self.proxy_cooldowns: Dict[str, float] = {}
+        self.adaptive_dispatch_gap: float = 0.65
         
         first_proxy = self.proxies[0] if self.proxies else None
         self.keys = [FreeTierKey(k, custom_base_url=first_proxy) for k in api_keys]
@@ -2855,13 +2866,41 @@ class GeminiFreeTierManager:
         self.model_token_limits = self.load_model_token_limits()
     
     def get_next_proxy_url(self) -> Optional[str]:
-        """動態輪替取用多雲代理端點 (Cloudflare -> Vercel -> Deno)"""
+        """健康度感知代理輪替：自動繞過處於 429/5xx 冷卻中的節點"""
         if not self.proxies:
             return None
         with self.lock:
-            p = self.proxies[self.proxy_idx]
-            self.proxy_idx = (self.proxy_idx + 1) % len(self.proxies)
-            return p
+            now_t = time.time()
+            n = len(self.proxies)
+            for _ in range(n):
+                p = self.proxies[self.proxy_idx]
+                self.proxy_idx = (self.proxy_idx + 1) % n
+                if now_t >= self.proxy_cooldowns.get(p, 0.0):
+                    return p
+            # 若全數代理暫時在冷卻中，挑選最早解鎖的代理並維持負載分散
+            return min(self.proxies, key=lambda p: self.proxy_cooldowns.get(p, 0.0))
+
+    def mark_proxy_rate_limited(self, proxy_url: Optional[str], cooldown_seconds: float = 35.0):
+        if not proxy_url:
+            return
+        with self.lock:
+            self.proxy_cooldowns[proxy_url] = time.time() + cooldown_seconds + random.uniform(2.0, 8.0)
+
+    def reserve_dispatch_slot(self) -> float:
+        """在鎖內預訂未來發送時隙，在鎖外睡眠，兼顧高併發與平滑抗風控節奏"""
+        with self.lock:
+            now_t = time.time()
+            target_t = max(now_t, getattr(self, "global_last_dispatch_time", 0.0) + self.adaptive_dispatch_gap)
+            self.global_last_dispatch_time = target_t
+            return max(0.0, target_t - now_t)
+
+    def adjust_dispatch_pacing(self, is_healthy: bool):
+        """AIMD 自適應流控：撞限流時立即拉寬間隔，連續成功時平滑回穩"""
+        with self.lock:
+            if is_healthy:
+                self.adaptive_dispatch_gap = max(0.55, self.adaptive_dispatch_gap * 0.94)
+            else:
+                self.adaptive_dispatch_gap = min(4.0, self.adaptive_dispatch_gap * 1.35 + 0.25)
             
     def _call_openai_compatible_raw(self, client, base_url, api_key, model, prompt_text, response_schema, temperature=0.1):
         """底層通用 API 呼叫器，自帶思考模型容錯與萬能 JSON 清洗"""
@@ -2930,6 +2969,7 @@ class GeminiFreeTierManager:
         is_solution_batch = "QuestionSolution" in str(response_schema)
 
         for name, base_url, key, model in fallback_pool:
+            http_client = None
             try:
                 logging.info(f"⚡ [觸發智慧備援] 切換至 {name} ({model}) 處理 (啟用分步拆解防截斷)...")
                 http_client = httpx.Client(timeout=60.0, verify=True, trust_env=False, headers={"User-Agent": "Mozilla/5.0"})
@@ -3028,6 +3068,10 @@ class GeminiFreeTierManager:
             except Exception as e:
                 logging.warning(f"⚠️ [{name}] 嘗試失敗 ({e})，切換至下一個備援平台...")
                 continue
+            finally:
+                if http_client is not None:
+                    try: http_client.close()
+                    except Exception: pass
 
         return None, "all_fallbacks_exhausted"
 
@@ -3357,13 +3401,10 @@ class GeminiFreeTierManager:
                 else:
                     thinking_config = None
             try:
-                # 🚀 平滑安全閥門：將出站微間隔調至 0.5 秒，搭配 8 條執行緒，打造最平穩安全的 API 請求節奏
-                with self.lock:
-                    now_t = time.time()
-                    time_since_last = now_t - getattr(self, "global_last_dispatch_time", 0.0)
-                    if time_since_last < 0.5:
-                        time.sleep(0.5 - time_since_last)
-                    self.global_last_dispatch_time = time.time()
+                # 🚀 無鎖預約發射時隙：各執行緒在鎖外平滑等候，消滅阻塞並防止尖峰流量觸發 Google 封鎖
+                wait_slot = self.reserve_dispatch_slot()
+                if wait_slot > 0:
+                    smart_sleep(wait_slot)
 
                 desc_str = f" {task_desc}" if task_desc else ""
                 
@@ -3396,7 +3437,9 @@ class GeminiFreeTierManager:
                     config=gen_config,
                 )
                 api_rtt = time.time() - api_t0
-                key_obj.record_call_outcome(True) # 記錄近 10 次成功
+                key_obj.record_call_outcome(True)
+                key_obj.reset_model_rate_limit_streak(model)
+                self.adjust_dispatch_pacing(True)
 
                 # 判定階段標籤
                 cur_stage_tag = "solution_gen"
@@ -3494,14 +3537,15 @@ class GeminiFreeTierManager:
                 
                 if is_server_or_proxy_overload:
                     attempts += 1
+                    self.adjust_dispatch_pacing(False)
+                    self.mark_proxy_rate_limited(chosen_proxy, cooldown_seconds=35.0)
                     
-                    # 1. 🚨 動態熔斷機制：一旦該模型報 503/504，強制將該模型全域降溫 45~75 秒，防止持續對已崩潰模型發送請求
                     with self.lock:
                         if key_obj:
                             key_obj.mark_model_rate_limited(model, cooldown_seconds=60.0)
                         if candidate_models and model in candidate_models:
                             candidate_models.remove(model)
-                            candidate_models.append(model) # 移到最末位
+                            candidate_models.append(model)
                     
                     chosen_proxy = self.get_next_proxy_url()
                     next_model_hint = f"，模型【{model}】熔斷冷卻 60 秒，自動切換至【{candidate_models[0] if candidate_models else '備援'}】"
@@ -3572,6 +3616,8 @@ class GeminiFreeTierManager:
 
                 attempts += 1
                 if e.code == 429 or "quota" in err_str or "exhausted" in err_str:
+                    self.adjust_dispatch_pacing(False)
+                    self.mark_proxy_rate_limited(chosen_proxy, cooldown_seconds=25.0)
                     self.handle_rate_limit_error(key_obj, model, err_str)
                     
                     # 🚨 遇到 429 時，精確將觸發限流的 model 移至候選清單末尾
@@ -4451,13 +4497,19 @@ class ExamParser:
                 enhancer_sharp = ImageEnhance.Sharpness(img_enhanced)
                 img_enhanced = enhancer_sharp.enhance(1.4)      # 提升 40% 銳利度
                 
-                # 儲存強化後的影像
+                # 儲存強化後的影像並立即釋放記憶體，防止百頁 PDF 撐爆 RAM
                 img_enhanced.save(filepath, "PNG")
+                try:
+                    img.close()
+                    img_enhanced.close()
+                    del pix
+                except Exception:
+                    pass
                 
-                # 正規化路徑為網頁/JSON 標準的斜線 "/"
                 normalized_path = filepath.replace("\\", "/")
                 image_paths.append(normalized_path)
             doc.close()
+            gc.collect()
         except Exception as e:
             logging.error(f"❌ 轉換 PDF {pdf_path} 為圖片時出錯: {e}")
         return image_paths
@@ -5488,11 +5540,12 @@ class ExamParser:
         # -----------------------------------------------------------------
         logging.info(f"🧠 [啟動雙模型圖片共識保底] 驗證解答卷 (目標: {target_year} {target_subject}): {os.path.basename(a_pdf)}")
         
-        # 1. 第一輪：帶入目標科目與學年驗證
-        ans_dict_1, pages_1 = self._run_single_ocr(a_pdf, model="gemini-3.5-flash", target_subject=target_subject, target_year=target_year)
-        
-        # 2. 第二輪：帶入目標科目與學年盲測驗證
-        ans_dict_2, pages_2 = self._run_single_ocr(a_pdf, model="gemini-3.5-flash-lite", target_subject=target_subject, target_year=target_year)
+        # 1 & 2. 雙模型併行執行各自獨立的解答 OCR 驗證，提速約 50%
+        with ThreadPoolExecutor(max_workers=2) as ocr_exec:
+            f1 = ocr_exec.submit(self._run_single_ocr, a_pdf, "gemini-3.5-flash", target_subject, target_year)
+            f2 = ocr_exec.submit(self._run_single_ocr, a_pdf, "gemini-3.5-flash-lite", target_subject, target_year)
+            ans_dict_1, pages_1 = f1.result()
+            ans_dict_2, pages_2 = f2.result()
         
         hit_pages = sorted(list(set(pages_1 + pages_2)))
         
@@ -7917,11 +7970,24 @@ class ExamParser:
             completed_indices = set() # 🆕 新增：追蹤本批次中已成功寫入資料庫的題目索引，防範重複寫入
             
             try:
-                # 🚨【一審前置把關】：在進入昂貴的 Stage 2 之前，先以 200 Token 快速修補題目文字、公式與圖片
+                # 🚀【條件式智慧一審】：只針對「有附圖、選填題、公式括號異常、缺乏 MinerU 真理層或曾失敗重試」的題目執行一審，節省約 35% API 呼叫
+                has_mineru_md = os.path.exists(os.path.join(img_dir, "mineru_output.md"))
                 for item in current_batch:
                     q_d = item["q_data"]
                     if not q_d.get("_preflight_audited"):
-                        self.run_preflight_audit(q_d, img_dir)
+                        qt_chk = str(q_d.get("question_text", ""))
+                        need_audit = (
+                            bool(q_d.get("image_paths"))
+                            or q_d.get("question_type") == "選填題"
+                            or (qt_chk.count("{") != qt_chk.count("}"))
+                            or (qt_chk.count("$") % 2 != 0)
+                            or any(bad in qt_chk for bad in ["??", "rac{"])
+                            or (not has_mineru_md)
+                            or (item.get("retry_count", 0) > 0)
+                            or len(qt_chk.strip()) < 15
+                        )
+                        if need_audit:
+                            self.run_preflight_audit(q_d, img_dir)
                         q_d["_preflight_audited"] = True
 
                 # 使用全域 Prompt 變數
@@ -8273,8 +8339,12 @@ class ExamParser:
                                         bad_tag_pattern = rf'!\[圖\s*{img_num}\]\([^)]*?diagram_Q{re.escape(safe_q_num)}_{img_num}\.png\)'
                                         sol['detailed_solution'] = re.sub(bad_tag_pattern, '', sol['detailed_solution'])
                             
-                            # 狀況 B：保底機制（如果 AI 忘記在內文嵌入圖片標籤，我們自動在最下方補上一張預設的「圖 1」）
+                            # 狀況 B：智慧保底繪圖（僅當題目無原卷附圖且確實涉及幾何/函數/物理圖表關鍵詞時才詢問繪圖，避免純理論題浪費 API）
                             else:
+                                visual_probe = q_data.get('question_text', '') + " " + detailed_sol_text
+                                visual_kws = ["圖", "三角形", "四邊形", "圓", "拋物線", "橢圓", "雙曲線", "函數", "坐標", "座標", "向量", "斜面", "受力", "力矩", "光路", "電路", "波形", "相圖", "曲線", "面積", "體積"]
+                                if q_data.get('has_image') or not any(vk in visual_probe for vk in visual_kws):
+                                    continue
                                 diagram_filename = f"diagram_Q{safe_q_num}_1.png"
                                 diagram_filepath = os.path.abspath(os.path.join(img_dir, diagram_filename)).replace("\\", "/")
                                 
@@ -8747,7 +8817,8 @@ class ExamParser:
         # =========================================================
         # 啟動考卷內題目並行處理 (ThreadPoolExecutor)
         # =========================================================
-        max_workers = max(2, min(len(API_KEYS) * 2, 6))  # 🚨 上限調整為 6 條執行緒，避免高併發時 PIL/RAM 峰值過載
+        # 搭配無鎖 AIMD 流控：Key 與代理充裕時擴展至 8 條併發處理長延遲 Thinking 請求；Key 少時自動收斂
+        max_workers = max(2, min(len(API_KEYS), max(4, len(self.ai_manager.proxies) * 2), 8))
         logging.info(f"🚀 開始並行詳解生成！啟動 {max_workers} 條執行緒 (啟用冷啟動階梯平滑調度)...")
         
         executor = ThreadPoolExecutor(max_workers=max_workers)

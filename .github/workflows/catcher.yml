@@ -380,9 +380,9 @@ jobs:
           MOCK_REMOTE="gdrive"
           if grep -q "\[gdrive_mock\]" rclone.conf; then MOCK_REMOTE="gdrive_mock"; fi
 
-          # 🛡️ 針對 GitHub Actions 機房 IP 專用防 429 參數：壓低併發、限制 TPS、拉長退避重試與加大分塊
-          RCLONE_SAFE="--fast-list --transfers 4 --checkers 8 --tpslimit 6 --tpslimit-burst 4 --drive-pacer-min-sleep 150ms --retries 8 --low-level-retries 15 --retries-sleep 20s --config rclone.conf"
-          RCLONE_ZIP_SAFE="--drive-chunk-size 256M --tpslimit 4 --tpslimit-burst 2 --drive-pacer-min-sleep 200ms --retries 8 --low-level-retries 15 --retries-sleep 20s --config rclone.conf"
+          # 🛡️ 針對 GitHub Actions 機房 IP 專用防 429 參數：嚴控 TPS 與 checkers、拉長 Drive Pacer 間隔
+          RCLONE_SAFE="--fast-list --transfers 3 --checkers 4 --tpslimit 4 --tpslimit-burst 2 --drive-pacer-min-sleep 250ms --retries 8 --low-level-retries 15 --retries-sleep 25s --config rclone.conf"
+          RCLONE_ZIP_SAFE="--drive-chunk-size 256M --tpslimit 3 --tpslimit-burst 2 --drive-pacer-min-sleep 250ms --retries 8 --low-level-retries 15 --retries-sleep 25s --config rclone.conf"
 
           # =========================================================
           # 🧹 [第 0 階段：優先雲端清理] 根據上傳者帳號對位刪除，遇第三方擁有者自動移出或改名隔離
@@ -457,9 +457,11 @@ jobs:
           # === 第三階段：散裝圖片分流同步 (保底增量備份) ===
           # =========================================================
           sleep 2
-          echo "🖼️ [第三階段] 散裝圖片雙軌增量同步..."
+          echo "🖼️ [第三階段] 散裝圖片雙軌增量同步（排除內部標記與中介檔以防 Drive 429）..."
           rclone copy ./exam_database_output gdrive:exam_database_output \
             --exclude "模擬考/**" \
+            --exclude "*.done" --exclude "*.failed" --exclude "*.tmp" --exclude "*.bak" \
+            --exclude "mineru_output.md" \
             --drive-chunk-size 128M \
             $RCLONE_SAFE -v || true
 
