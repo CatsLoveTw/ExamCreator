@@ -9,7 +9,7 @@ import unicodedata
 from difflib import SequenceMatcher
 from typing import List, Dict, Any, Tuple, Set, Optional
 import fitz  # PyMuPDF
-from catcher import sanitize_latex_syntax
+from catcher import sanitize_latex_syntax, get_expected_question_threshold
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -712,8 +712,9 @@ def heal_residual_json_defects(q: dict) -> dict:
     if det_sol:
         det_sol = re.sub(r'(?:^|\n)[^\n]*(?:本系統的?防偽|防偽與真理原則|本系統防偽)[^\n]*', '', det_sol)
         det_sol = re.sub(r'(?:^|\n)哎呀[！!]*\s*', '\n', det_sol)
-        if any(bad in det_sol for bad in ["算錯了", "等一下，", "重算一次"]):
-            logging.warning(f"⚠️ [詳解純淨度提示] 題號 {q_num} 內文殘留 AI 試錯口吻，建議列入單題重寫。")
+        if any(bad in det_sol for bad in ["算錯了", "等一下，", "重算一次", "哎呀"]):
+            q["_needs_purity_rerun"] = True
+            logging.warning(f"⚠️ [詳解純淨度提示] 題號 {q_num} 內文殘留 AI 試錯口吻，已列入自動重寫隊列。")
 
     # 3. 選擇題答案校正與多選誤標搶救（區分「多選誤標為單選」與「單選值誤讀如 23->4」）
     if q_type in ["單選題", "多選題"] and opts:
@@ -1924,23 +1925,8 @@ def run_database_repair_suite():
 
         current_count = len(merged_list)
         
-        # 🚨 [歷史課綱動態門檻]：精確還原各年代大考真實題數下限
-        if clean_sub == "國文":
-            r_min = 36 if y_val >= 107 else 20
-        elif clean_sub == "國寫":
-            r_min = 2
-        elif clean_sub == "自然":
-            r_min = 52 if y_val >= 111 else 58
-        elif clean_sub == "社會":
-            r_min = 58 if y_val >= 111 else 64
-        elif clean_sub == "物理":
-            r_min = 20 if y_val >= 95 else 16
-        elif clean_sub == "生物":
-            r_min = 34 if y_val >= 100 else 23
-        elif clean_sub in ["數學A", "數學B", "數學"]:
-            r_min = 15 if (y_val >= 111 or "學測" in meta["spec_name"]) else 12
-        else:
-            r_min, _ = EXAM_REASONABLE_RANGES.get(clean_sub, (12, 50))
+        # 🚨 與 catcher.py 共用單一門檻真理源，100% 消除完工數反覆增減
+        r_min = get_expected_question_threshold(clean_sub, y_val, e_type)
 
         # 🚨 雙向護城河判決（移除重複覆蓋邏輯，確保最小合理題數與數甲/乙/化學保護生效）：
         if clean_sub in ["數學甲", "數學乙", "化學"]:
@@ -1953,6 +1939,33 @@ def run_database_repair_suite():
         else:
             is_complete = (current_count >= r_min)
             display_threshold = r_min
+
+        # 收集殘留試錯口吻的題目供 catcher.py 啟動時單題重寫（並移除暫存旗標避免寫入資料庫）
+        target_save_path = canonical_db_path if is_complete else canonical_partial_path
+        purity_reruns_batch = []
+        for q in merged_list:
+            if q.pop("_needs_purity_rerun", False):
+                purity_reruns_batch.append({
+                    "db_path": target_save_path,
+                    "question_number": str(q.get("question_number", "")).strip(),
+                    "question_type": str(q.get("question_type", "")).strip()
+                })
+        if purity_reruns_batch:
+            try:
+                existing_pr = []
+                if os.path.exists("pending_purity_reruns.json"):
+                    with open("pending_purity_reruns.json", "r", encoding="utf-8") as prf:
+                        existing_pr = json.load(prf)
+                seen_pr = {(x.get("db_path"), x.get("question_number"), x.get("question_type")) for x in existing_pr}
+                for item in purity_reruns_batch:
+                    k_pr = (item["db_path"], item["question_number"], item["question_type"])
+                    if k_pr not in seen_pr:
+                        existing_pr.append(item)
+                        seen_pr.add(k_pr)
+                with open("pending_purity_reruns.json", "w", encoding="utf-8") as prf:
+                    json.dump(existing_pr, prf, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
 
         # 寫入正規命名的目標檔案
         if is_complete:

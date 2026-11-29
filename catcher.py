@@ -182,6 +182,30 @@ def natural_sort_key(s):
     parts = re.split(r'(\d+)', s_str)
     return [int(text) if text.isdigit() else text.lower() for text in parts]
 
+def get_expected_question_threshold(subject_name: str, y_val: int, exam_type: str = "") -> int:
+    """全系統（catcher.py 與 repair_database.py）唯一共用的考卷完工最低題數標準，徹底消滅門檻不一致導致的完工數震盪"""
+    clean_s = re.sub(r'(?:考科|科)$', '', str(subject_name).strip())
+    if clean_s in ["高中數學甲", "數甲"]: clean_s = "數學甲"
+    elif clean_s in ["高中數學乙", "數乙"]: clean_s = "數學乙"
+    elif clean_s in ["高中數學A", "數A"]: clean_s = "數學A"
+    elif clean_s in ["高中數學B", "數B"]: clean_s = "數學B"
+    elif clean_s in ["國綜", "國語文"]: clean_s = "國文"
+    elif clean_s in ["國語文寫作", "寫作測驗"]: clean_s = "國寫"
+
+    if clean_s == "國寫": return 2
+    if clean_s == "國文": return 36 if y_val >= 107 else 20
+    if any(k in clean_s for k in ["自然", "自考", "理綜"]): return 52 if y_val >= 111 else 58
+    if any(k in clean_s for k in ["社會", "社考", "文綜"]): return 58 if y_val >= 111 else 64
+    if "物理" in clean_s: return 20 if y_val >= 95 else 16
+    if "化學" in clean_s: return 21
+    if "生物" in clean_s: return 34 if y_val >= 100 else 23
+    if any(k in clean_s for k in ["英文", "英語"]): return 45
+    if clean_s in ["數學甲", "數學乙"]: return 11
+    if "數" in clean_s:
+        return 15 if (y_val >= 111 or exam_type in ["GSAT", "MOCK_GSAT"]) else 12
+    if any(k in clean_s for k in ["歷史", "地理", "公民"]): return 36
+    return 24
+
 def clean_ocr_answer_format(ans_str: str) -> str:
     """清理多欄解答排版干擾下的格式污染與中文字洩漏，並排除手寫題的斜線與無效字元"""
     import re
@@ -4274,17 +4298,21 @@ class ExamParser:
     def classify_page_type(page_text: str, page_num: int, total_pages: int) -> str:
         """
         🚨 智能頁面屬性分類器：
-        精準判定頁面為 COVER(封面)、TOC(目錄)、SUMMARY(知識彙整)、SOLUTION(解答詳解)、QUESTION(正式試題)
+        嚴格區分「真正解答頁」與「題目卷內含『簡答題/答案卡作答』之試題頁」，絕不誤殺題目卷後半部！
         """
         clean_t = page_text.strip()
-        
-        # 1. 解答/詳解/簡答表格頁面判定（全面納入標準答案、簡答、選填題答案表）
-        sol_markers = [
-            "參考詳解", "試題詳解", "考科詳解", "參考答案暨詳解", "【詳解】", "【解析】", 
-            "答案與詳解", "選擇題答案確定稿", "答案公佈", "參考答案", "標準答案", 
-            "選擇題答案", "選填題答案", "非選擇題答案", "簡答", "解答", "答案表", "答案卡"
+
+        # 1. 僅匹配明確的解答本／答案表標題（絕不用寬泛的「簡答」「答案卡」誤殺混合題試題頁）
+        strict_sol_markers = [
+            "參考詳解", "試題詳解", "考科詳解", "參考答案暨詳解", "【詳解】", "【解析】",
+            "答案與詳解", "選擇題答案確定稿", "答案公佈", "選擇題參考答案", "非選擇題參考答案",
+            "選擇題答案", "選填題答案", "非選擇題答案", "答案表"
         ]
-        if any(sm in clean_t for sm in sol_markers):
+        has_question_body = bool(re.search(r'(?:第\s*\d+\s*題|\([A-E]\)|\(1\).*\(2\))', clean_t))
+        if any(sm in clean_t for sm in strict_sol_markers):
+            if not has_question_body or any(k in clean_t for k in ["【解析】", "參考詳解", "參考答案暨詳解", "出處："]):
+                return "SOLUTION"
+        if re.search(r'(?:^|\n)\s*(?:參考答案|標準答案|試題解答|解答)\s*(?:\n|$)', clean_t) and not has_question_body:
             return "SOLUTION"
             
         # 額外特徵：若頁面出現密集題號與答案對照（如大量出現 "1. A"、"2. B" 或選填題列號對照）
@@ -5993,22 +6021,7 @@ class ExamParser:
                         
                 merged_checkpoint_list = list(merged_checkpoint_map.values())
                 
-                # 🚨 核心修復：依據大考真實學科動態計算合理的最低題數門檻，絕不讓 72 題的考卷在 15~40 題被腰斬！
-                clean_sub_check = str(subject).strip()
-                if any(k in clean_sub_check for k in ["社會", "社考"]):
-                    min_expected_q = 65  # 學測社會 72 題，至少需達 65 題
-                elif any(k in clean_sub_check for k in ["自然", "自考", "理綜"]):
-                    min_expected_q = 60  # 學測自然 68 題，至少需達 60 題
-                elif any(k in clean_sub_check for k in ["英文", "英語"]):
-                    min_expected_q = 45  # 英文通常 50~56 題
-                elif any(k in clean_sub_check for k in ["國文", "國綜"]):
-                    min_expected_q = 38  # 國文通常 40~44 題
-                elif any(k in clean_sub_check for k in ["數", "math"]):
-                    min_expected_q = 10  # 數學通常 15~22 題
-                elif "國寫" in clean_sub_check:
-                    min_expected_q = 2   # 國寫 2 題
-                else:
-                    min_expected_q = 20  # 其餘單科分科測驗/指考通常 25~35 題
+                min_expected_q = get_expected_question_threshold(clean_subj_name, y_val, exam_type)
                 
                 # 🚨 雙重品質門檻：數量達標 +「每一題都必須具有實質詳細解答」，才准許跳過！
                 has_all_solutions = (
@@ -6197,46 +6210,40 @@ class ExamParser:
                     logging.info(f"📑 [模考獨立詳解本鎖定] 題目卷 {len(q_image_paths)} 頁，詳解卷 {len(mock_sol_page_indices)} 頁。")
                 except Exception as e:
                     logging.warning(f"讀取獨立詳解卷失敗: {e}")
+            elif not is_combined_pdf:
+                # 獨立題目卷 PDF（如學測／分科／指考官方題本）絕不進行詳解切分，100% 保留全部試題頁碼！
+                target_cycle = {"q_pages": list(range(len(all_rendered_pages))), "sol_pages": []}
             else:
-                # 🚨 [單卷防切碎保護與排版邊界判定]：
+                # 🚨 [合卷防切碎保護與排版邊界判定]：
                 total_p_cnt = len(all_rendered_pages)
                 if total_p_cnt <= 30:
                     sol_start_p = -1
                     ans_headers = [
-                        "[參考詳解]", "【參考詳解】", "參考詳解", "參考答案暨詳解", "考科詳解", 
-                        "試題詳解", "答案與解析", "【解析】", "出處：", "參考答案", "標準答案", 
-                        "選擇題答案", "選填題答案", "非選擇題答案", "簡答", "解答"
+                        "[參考詳解]", "【參考詳解】", "參考詳解", "參考答案暨詳解", "考科詳解",
+                        "試題詳解", "答案與解析", "【解析】", "出處：", "選擇題答案確定稿",
+                        "選擇題參考答案", "選擇題答案", "選填題答案", "非選擇題答案"
                     ]
                     try:
                         doc_peek = fitz.open(q_pdf)
-                        # 從 35% 處開始向後掃描詳解起始標題
                         for p_i in range(int(total_p_cnt * 0.35), total_p_cnt):
-                            txt = doc_peek[p_i].get_text("text").replace(" ", "")
-                            if any(k in txt for k in ans_headers):
-                                sol_start_p = p_i
-                                break
-                            if ("答案" in txt or "解答" in txt) and any(k in txt for k in ["單選", "多選", "選填", "題號"]):
+                            raw_txt_p = doc_peek[p_i].get_text("text")
+                            txt = raw_txt_p.replace(" ", "")
+                            if any(k in txt for k in ans_headers) or re.search(r'(?:^|\n)\s*(?:參考答案|標準答案|試題解答|解答)\s*(?:\n|$)', raw_txt_p):
                                 sol_start_p = p_i
                                 break
                     except Exception as pe:
                         logging.warning(f"掃描詳解起始頁異常: {pe}")
                     finally:
-                        # 🚨 必須在 for 迴圈完全結束後才關閉 doc_peek，絕對不可在迴圈內部關閉！
                         if 'doc_peek' in locals() and not doc_peek.is_closed:
                             doc_peek.close()
 
-                    # 判定邊界
                     if sol_start_p != -1:
                         q_page_idxs = list(range(sol_start_p))
                         sol_page_idxs = list(range(sol_start_p, total_p_cnt))
                         target_cycle = {"q_pages": q_page_idxs, "sol_pages": sol_page_idxs}
                     else:
-                        # 文字層無明顯標題時，直接採用多模態探針辨識出的真實循環邊界
                         cycles = self.segment_compilation_cycles_multimodal(q_pdf, all_rendered_pages, year, mock_tag, clean_subj_name)
-                        if cycles and cycles[0].get("sol_pages"):
-                            target_cycle = cycles[0]
-                        else:
-                            target_cycle = cycles[0] if cycles else {"q_pages": list(range(total_p_cnt)), "sol_pages": []}
+                        target_cycle = cycles[0] if cycles else {"q_pages": list(range(total_p_cnt)), "sol_pages": []}
                 else:
                     # 100+ 頁超大合訂本啟動循環切分狀態機
                     cycles = self.segment_compilation_cycles_multimodal(q_pdf, all_rendered_pages, year, mock_tag, clean_subj_name)
@@ -6297,17 +6304,7 @@ class ExamParser:
         if not 'rubric_image_paths' in locals():
             rubric_image_paths = []
 
-        # 計算本科合理題數下限，判斷現有 raw 快取是否缺漏大量題目
-        if "國寫" in clean_subj_name: expected_min_backfill = 2
-        elif clean_subj_name in ["數學甲", "數學乙"]: expected_min_backfill = 11
-        elif "數" in clean_subj_name: expected_min_backfill = 15
-        elif "化學" in clean_subj_name: expected_min_backfill = 21
-        elif "物理" in clean_subj_name: expected_min_backfill = 18
-        elif "自然" in clean_subj_name: expected_min_backfill = 52
-        elif "社會" in clean_subj_name: expected_min_backfill = 58
-        elif "英文" in clean_subj_name: expected_min_backfill = 45
-        elif "國文" in clean_subj_name: expected_min_backfill = 36 if y_val >= 107 else 20
-        else: expected_min_backfill = 32
+        expected_min_backfill = get_expected_question_threshold(clean_subj_name, y_val, exam_type)
 
         needs_page_backfill = (len(all_extracted_questions) == 0) or (len(all_extracted_questions) < expected_min_backfill)
         if needs_page_backfill and all_extracted_questions:
@@ -6388,15 +6385,15 @@ class ExamParser:
 
             # 🚀【MinerU 真理分段裝配】：MinerU 做為各頁排版真理層，嚴禁單次 Prompt 試圖吞下全卷 70 題造成 Token 溢出截斷！
             # 🚀 若已有部分題目，計算已掃描覆蓋的頁碼（若僅剩 1~3 題殘骸，為防該頁截斷漏題，不跳過已覆蓋頁，由去重合併處理）
+            # 只跳過至少已有 4 題的飽和頁面，防止 1 頁含 5~6 題卻因先前僅抓到 2 題而被永久漏掃
             covered_pages = set()
             if len(all_extracted_questions) > 3:
                 page_counts = {}
                 for q_it in all_extracted_questions:
                     pn = int(q_it.get("page_number", 0)) - 1
                     if pn >= 0: page_counts[pn] = page_counts.get(pn, 0) + 1
-                # 只跳過至少有 2 題以上且非最後一頁的頁面
                 max_cov = max(page_counts.keys()) if page_counts else -1
-                covered_pages = {p for p, cnt in page_counts.items() if cnt >= 2 and p < max_cov}
+                covered_pages = {p for p, cnt in page_counts.items() if cnt >= 4 and p < max_cov}
 
             pages = []
             allowed_q_set = set(q_page_idxs) if 'q_page_idxs' in locals() else set(range(len(doc)))
@@ -6408,7 +6405,8 @@ class ExamParser:
                 p_type = self.classify_page_type(raw_page_text, page_num, len(doc))
                 if p_type in ["COVER", "TOC", "SUMMARY", "SOLUTION"]: continue
                 pages.append(page_num)
-            page_batch_size = 2 if is_stem else 3
+            # 最高批次上限降為 2 頁，避免社會/英文高密度題頁截斷漏題
+            page_batch_size = 2
 
             for b_idx in range(0, len(pages), page_batch_size):
                 check_global_timeout()
@@ -8295,6 +8293,51 @@ class ExamParser:
                         # 呼叫預校驗器進行格式與類型清洗
                         pre_validate_format(q_data, sol)
 
+                    # 🛡️【Python 確定性純淨度與選項完整性閘門】：
+                    # 在花費繪圖與 Stage 3 API 前先用程式攔截試錯草稿語氣或漏分析選項，直接退回重寫！
+                    scratchpad_markers = ["哎呀", "算錯了", "等一下，", "重算一次", "不對，應該", "我看錯了", "本系統的防偽", "真理原則"]
+                    clean_valid_batch = []
+                    clean_salvaged_solutions = []
+                    for idx, item in enumerate(valid_batch):
+                        q_d = item["q_data"]
+                        s_d = salvaged_solutions[idx]
+                        combined_sol_txt = " ".join(
+                            str(s_d.get(f, "")) for f in ["question_analysis", "solving_strategy", "detailed_solution"]
+                        )
+                        hit_scratch = next((m for m in scratchpad_markers if m in combined_sol_txt), None)
+
+                        missing_opts = []
+                        if q_d.get("question_type") in ["單選題", "多選題"] and q_d.get("options"):
+                            expected_keys = [str(o.get("key", "")).strip().upper() for o in q_d["options"] if str(o.get("key", "")).strip()]
+                            analyzed_keys = {
+                                str(o.get("key", "")).strip().upper()
+                                for o in (s_d.get("options_analysis") or [])
+                                if isinstance(o, dict) and str(o.get("key", "")).strip()
+                            }
+                            missing_opts = [k for k in expected_keys if k not in analyzed_keys]
+
+                        if hit_scratch or missing_opts:
+                            item["retry_count"] += 1
+                            reason_parts = []
+                            if hit_scratch:
+                                reason_parts.append(f"內文殘留試錯草稿或系統字眼「{hit_scratch}」，必須重寫為乾淨、一次推導到位的板書定稿")
+                            if missing_opts:
+                                reason_parts.append(f"options_analysis 遺漏了選項 {missing_opts} 的獨立分析")
+                            item["critique"] = "；".join(reason_parts)
+                            if item["retry_count"] < max_single_attempts:
+                                retry_items.append(item)
+                                logging.warning(f"🛡️ {paper_tag} [純淨/對位攔截] 題號 {q_d.get('question_number')}：{item['critique']}")
+                            else:
+                                logging.warning(f"⚠️ 題號 {q_d.get('question_number')} 純淨度重試達上限，保留至下次補解。")
+                        else:
+                            clean_valid_batch.append(item)
+                            clean_salvaged_solutions.append(s_d)
+
+                    valid_batch = clean_valid_batch
+                    salvaged_solutions = clean_salvaged_solutions
+                    if not valid_batch:
+                        return retry_items, new_batch_size
+
                     # === 2026 架構：步驟四 - 自動幾何/函數/科學圖解生成 ===
                     for idx, sol in enumerate(salvaged_solutions):
                         q_data = valid_batch[idx]["q_data"]
@@ -8941,18 +8984,8 @@ class ExamParser:
 
         valid_solved_questions = [q for q in all_final_questions if is_really_complete(q)]
         
-        # 2. 🚨 雙重完工判讀：與 repair_database.py 完全對齊之歷史課綱動態下限！
-        if clean_subj_name == "國文": target_min = 36 if y_val >= 107 else 20
-        elif clean_subj_name == "國寫": target_min = 2
-        elif clean_subj_name == "自然": target_min = 52 if y_val >= 111 else 58
-        elif clean_subj_name == "社會": target_min = 58 if y_val >= 111 else 64
-        elif clean_subj_name == "物理": target_min = 20 if y_val >= 95 else 16
-        elif clean_subj_name == "化學": target_min = 21
-        elif clean_subj_name == "生物": target_min = 34 if y_val >= 100 else 23
-        elif clean_subj_name == "英文": target_min = 45
-        elif clean_subj_name in ["數學甲", "數學乙"]: target_min = 11
-        elif "數" in clean_subj_name: target_min = 15 if (y_val >= 111 or exam_type in ["GSAT", "MOCK_GSAT"]) else 12
-        else: target_min = 28
+        # 2. 🚨 採用全系統唯一門檻函式，保證 catcher.py 與 repair_database.py 判定完全一致
+        target_min = get_expected_question_threshold(clean_subj_name, y_val, exam_type)
 
         # 🚨 剛性門檻：題數不足、有空白詳解、或題幹殘留「詳見題目卷」者，【強制維持 partial】，下次自動補齊真題！
         has_empty_sols = any(len(str(q.get("detailed_solution", "")).strip()) < 20 for q in valid_solved_questions)
@@ -9784,6 +9817,89 @@ if __name__ == "__main__":
 
     # 🚨 優先執行使用者回報的單題重跑手術（重新核對來源PDF、重裁圖片、重跑詳解、重繪圖解）
     execute_all_pending_tickets(parser, TARGET_DIRECTORIES, output_directory)
+
+    # 🧹 自動洗淨 repair_database.py 標記出的歷史「試錯口吻殘留題」（如題號 E/31/32）
+    if os.path.exists("pending_purity_reruns.json"):
+        try:
+            with open("pending_purity_reruns.json", "r", encoding="utf-8") as pf:
+                purity_jobs = json.load(pf)
+            if purity_jobs:
+                logging.info(f"🧹 [歷史純淨度自癒] 偵測到 {len(purity_jobs)} 題含試錯口吻舊題，啟動旗艦模型乾淨重寫...")
+                remaining_jobs = []
+                for p_job in purity_jobs[:15]:
+                    db_fp = p_job.get("db_path", "")
+                    t_qn = str(p_job.get("question_number", "")).strip()
+                    t_qt = str(p_job.get("question_type", "")).strip()
+                    if not db_fp or not os.path.exists(db_fp):
+                        continue
+                    try:
+                        with open(db_fp, "r", encoding="utf-8") as jf:
+                            q_list = json.load(jf)
+                        t_idx = next((i for i, q in enumerate(q_list) if str(q.get("question_number", "")).strip() == t_qn and (not t_qt or q.get("question_type") == t_qt)), -1)
+                        if t_idx == -1:
+                            continue
+                        t_q = q_list[t_idx]
+                        q_sub = t_q.get("sub_subject", "數學")
+                        q_rubric = SUBJECT_DIFFICULTY_RUBRICS.get(q_sub, GENERAL_DIFFICULTY_RUBRIC)
+                        q_allowed = SUBJECT_TAXONOMY.get(q_sub, {"topics": [], "techniques": []})
+                        opts_s = "\n".join([f"- ({o.get('key')}) {o.get('value')}" for o in (t_q.get("options") or [])]) or "無"
+                        ans_l = f"【{t_q.get('answer', '')}】"
+                        p_prompt = (
+                            PROMPT_STAGE_2_INTRO.format(batch_size=1)
+                            + f"=== 待潤飾重寫題目 ===\n題號：{t_qn}\n題型：{t_q.get('question_type')}\n共同背景：{t_q.get('shared_context', '無')}\n題幹：{t_q.get('question_text')}\n選項：\n{opts_s}\n官方答案：{ans_l}\n"
+                            + "\n🚨【重要重寫指令】：先前版本在詳解中混入了試錯草稿（如「哎呀」「算錯了」「重算一次」），請重新撰寫一份【完全零草稿、一步到位、嚴謹流暢】的補教名師定稿！\n"
+                            + PROMPT_STAGE_2_MAIN.format(
+                                current_taipei_time=get_current_taipei_time_str(),
+                                subject_rubric=q_rubric, q_answer=ans_l,
+                                topics=q_allowed.get('topics', []), technique=q_allowed.get('techniques', []),
+                                math_scope_instruction="", subject_specific_instruction=""
+                            )
+                        )
+                        p_contents = [p_prompt]
+                        p_imgs = []
+                        try:
+                            for ip in (t_q.get("image_paths") or []):
+                                if os.path.exists(ip):
+                                    im = Image.open(ip)
+                                    p_imgs.append(im)
+                                    p_contents.append(im)
+                            sol_b, _ = parser.ai_manager.generate_with_retry(
+                                contents=p_contents, response_schema=QuestionSolutionBatch,
+                                temperature=0.2, preferred_model="gemini-4-hydrogen",
+                                enable_thinking=True, thinking_level="HIGH",
+                                task_desc=f"[試錯自癒重寫 Q{t_qn}]"
+                            )
+                        finally:
+                            for im in p_imgs:
+                                try: im.close()
+                                except Exception: pass
+
+                        if sol_b and sol_b.get("solutions"):
+                            new_sol = s2t_recursive(sol_b["solutions"][0])
+                            if not any(m in str(new_sol.get("detailed_solution", "")) for m in ["哎呀", "算錯了", "等一下，", "重算一次"]):
+                                pre_validate_format(t_q, new_sol)
+                                if isinstance(new_sol.get("options_analysis"), list):
+                                    fmt_o = [f"- **({o.get('key')})** {o.get('explanation')}" for o in new_sol["options_analysis"] if o.get("key") and o.get("explanation")]
+                                    new_sol["options_analysis"] = "\n".join(fmt_o) if fmt_o else "本題為非選擇題/選填題，無選項可供分析。"
+                                t_q.update(new_sol)
+                                q_list[t_idx] = t_q
+                                atomic_json_dump(db_fp, q_list)
+                                logging.info(f"✨ [歷史純淨度自癒成功] 已乾淨重寫 {os.path.basename(db_fp)} 題號 {t_qn}！")
+                            else:
+                                remaining_jobs.append(p_job)
+                        else:
+                            remaining_jobs.append(p_job)
+                    except Exception as pe:
+                        logging.warning(f"重寫題號 {t_qn} 失敗: {pe}")
+                        remaining_jobs.append(p_job)
+                remaining_jobs.extend(purity_jobs[15:])
+                if remaining_jobs:
+                    atomic_json_dump("pending_purity_reruns.json", remaining_jobs)
+                else:
+                    try: os.remove("pending_purity_reruns.json")
+                    except Exception: pass
+        except Exception as e:
+            logging.warning(f"執行歷史試錯題重寫跳過: {e}")
     
     # =========================================================================
     # 🚀 優先插隊：執行管理員新上傳的試卷排隊任務清單 (Priority Upload Tasks)
@@ -9883,14 +9999,7 @@ if __name__ == "__main__":
             try:
                 with open(target_db, "r", encoding="utf-8") as jf:
                     db_items = json.load(jf)
-                    # 🚨 精準門檻：與 process_exam_paper 內部的 min_expected_q 完全對齊，防止殘卷被誤判跳過
-                    if any(k in clean_s for k in ["社會", "社考"]): min_q = 65
-                    elif any(k in clean_s for k in ["自然", "自考", "理綜"]): min_q = 60
-                    elif any(k in clean_s for k in ["英文", "英語"]): min_q = 45
-                    elif any(k in clean_s for k in ["國文", "國綜"]): min_q = 38
-                    elif clean_s == "國寫": min_q = 2
-                    elif any(k in clean_s for k in ["數", "math"]): min_q = 10
-                    else: min_q = 20
+                    min_q = get_expected_question_threshold(clean_s, y_val, e_type)
                     has_real_sols = all(len(str(q.get("detailed_solution", "")).strip()) >= 20 for q in db_items)
                     return len(db_items) >= min_q and has_real_sols
             except Exception: pass
@@ -10002,13 +10111,7 @@ if __name__ == "__main__":
             try:
                 with open(target_db, "r", encoding="utf-8") as jf:
                     db_items = json.load(jf)
-                    if any(k in clean_s for k in ["社會", "社考"]): min_q = 65
-                    elif any(k in clean_s for k in ["自然", "自考", "理綜"]): min_q = 60
-                    elif any(k in clean_s for k in ["英文", "英語"]): min_q = 45
-                    elif any(k in clean_s for k in ["國文", "國綜"]): min_q = 38
-                    elif clean_s == "國寫": min_q = 2
-                    elif any(k in clean_s for k in ["數", "math"]): min_q = 10
-                    else: min_q = 20
+                    min_q = get_expected_question_threshold(clean_s, y_val, e_type)
                     if len(db_items) >= min_q:
                         pre_completed_count += 1
                         GLOBAL_METRICS.update_exam_progress(p_label, len(db_items), len(db_items), "✅ 100% 完工 (歷史存檔)")
