@@ -415,9 +415,9 @@ def clean_latex_corruptions(text: str) -> str:
 
     text = "".join(parts)
     
-    # 🚨 2. 修復粗體語法 **...$公式$** 導致的 KaTeX 語法解析崩潰
-    text = re.sub(r'\*\*\s*(\([a-d]\))?\s*\$', r'**\1** $', text)
-    text = re.sub(r'\$\s*\*\*', r'$ **', text)
+    # 🚨 2. 修復 ** (a)$...$ 黏連，但嚴禁破壞合法的 **$x=1$** 粗體公式定界
+    text = re.sub(r'\*\*\s*(\([a-d]\))\s*\$', r'**\1** $', text)
+    text = re.sub(r'\$\s*\*\*([^\$\n]+?)\*\*\s*\$', r'**$\1$**', text)
     text = re.sub(r' +', ' ', text)
 
     return text.strip()
@@ -2041,7 +2041,7 @@ def cleanup_duplicate_and_orphan_images() -> Tuple[int, int]:
                     referenced_rel_paths.add(os.path.relpath(resolved, DATABASE_DIR).replace("\\", "/"))
             # 2. 直接路徑字串
             if obj.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-                clean_p = obj.replace("\\", "/")
+                clean_p = obj.replace("\\", "/").lstrip("./")
                 parts = clean_p.split("/")
                 if "images" in parts:
                     idx = parts.index("images")

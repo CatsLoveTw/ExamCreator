@@ -39,8 +39,14 @@ def handle_system_shutdown(signum, frame):
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 GLOBAL_START_TIME = time.time()
-MAX_EXECUTION_TIME_SECONDS = 4.0 * 3600  # 5 小時安全時間上限，保證在 6h GHA 砍掉前優雅退出
+MAX_EXECUTION_TIME_SECONDS = 4.0 * 3600  # 4 小時硬上限，確保為 Pull/Repair/Push/Auto-Loop 保留 110 分鐘
+SOFT_STOP_TIME_SECONDS = MAX_EXECUTION_TIME_SECONDS - 300  # 3 小時 55 分軟著陸點：停止開新批次，專心等手頭大批量算完存檔
 
+def is_soft_stop_reached() -> bool:
+    """檢查是否進入收尾緩衝期（已達 3h55m 或收到 Web 手動停止）"""
+    if getattr(GLOBAL_METRICS, "stop_requested", False):
+        return True
+    return (time.time() - GLOBAL_START_TIME) >= SOFT_STOP_TIME_SECONDS
 import gc
 
 # 🚨 並發資源安全鎖與解答更正快取
@@ -610,9 +616,15 @@ def sanitize_latex_syntax(text: str) -> str:
     text = re.sub(r'\$\s*\*\*([^\$]+?)\s*\$', r'**$\1$**', text)
     text = re.sub(r'(\([A-Za-z0-9]\))\s*\$', r'\1 $', text) # 修復 (A)$x$ 黏連
 
-    # 2. 替換 KaTeX 在行內無法支援的環境（將 align*, equation 轉化為 aligned）
-    text = re.sub(r'\\begin\{(?:align\*?|equation\*?)\}', r'\\begin{aligned}', text)
-    text = re.sub(r'\\end\{(?:align\*?|equation\*?)\}', r'\\end{aligned}', text)
+    # 2. 替換 KaTeX 不支援之環境與非標準巨集（align/equation/eqnarray -> aligned, gather -> gathered, \degree -> ^\circ）
+    text = re.sub(r'\\begin\{(?:align\*?|equation\*?|eqnarray\*?)\}', r'\\begin{aligned}', text)
+    text = re.sub(r'\\end\{(?:align\*?|equation\*?|eqnarray\*?)\}', r'\\end{aligned}', text)
+    text = re.sub(r'\\begin\{gather\*?\}', r'\\begin{gathered}', text)
+    text = re.sub(r'\\end\{gather\*?\}', r'\\end{gathered}', text)
+    text = re.sub(r'\\degree\b', r'^\\circ', text)
+    text = re.sub(r'\\(?:overarc|overparen)\{([^}]*)\}', r'\\widehat{\1}', text)
+    text = re.sub(r'\\mbox(?=\s*\{)', r'\\text', text)
+    text = re.sub(r'\\bold(?=\s*\{)', r'\\mathbf', text)
 
     # 2.5 🚨 強制清洗 OCR 或 AI 幻覺產生的殘影符號（如 \l\left 變成 \left）
     text = re.sub(r'\\l\\left', r'\\left', text)
@@ -643,20 +655,30 @@ def sanitize_latex_syntax(text: str) -> str:
             )
     text = "".join(math_segments)
 
-    # 5. 處理 $$ ... $$ 區塊（防止 KaTeX 多重巢狀包裹）
+    def _balance_left_right(math_str: str) -> str:
+        l_cnt = len(re.findall(r'\\left(?![a-zA-Z])', math_str))
+        r_cnt = len(re.findall(r'\\right(?![a-zA-Z])', math_str))
+        if l_cnt > r_cnt:
+            math_str += (r' \right.' * (l_cnt - r_cnt))
+        elif r_cnt > l_cnt:
+            math_str = (r'\left. ' * (r_cnt - l_cnt)) + math_str
+        return math_str
+
+    # 5. 處理 $$ ... $$ 區塊（防止 KaTeX 多重巢狀包裹與 \left/\right 失衡）
     def clean_display_block(m):
         content = m.group(1).replace('$', '')
         content = re.sub(r'(?<=[\w\)\}])\s*\\\s+(?=[\w\(\{])', r' \\\\ ', content)
-        return f"$${content.strip()}$$"
+        content = _balance_left_right(content.strip())
+        return f"$${content}$$"
     text = re.sub(r'\$\$(.*?)\$\$', clean_display_block, text, flags=re.DOTALL)
 
-    # 6. 行內公式 $ ... $ 深度修復（去除換行、平衡大括號、抽出中文標點）
+    # 6. 行內公式 $ ... $ 深度修復（去除換行、平衡大括號與 \left/\right、抽出中文標點）
     def fix_inline_math(m):
         math_content = m.group(1)
         # 🚨 KaTeX 致命殺手：行內公式絕對不能有 \n 或 \r，必須替換為空格
         math_content = math_content.replace('\n', ' ').replace('\r', ' ')
 
-        # 大括號平衡修補
+        # 大括號與 \left/\right 平衡修補
         o_b = math_content.count('{')
         c_b = math_content.count('}')
         if o_b > c_b:
@@ -666,6 +688,7 @@ def sanitize_latex_syntax(text: str) -> str:
             while diff > 0 and math_content.endswith('}'):
                 math_content = math_content[:-1]
                 diff -= 1
+        math_content = _balance_left_right(math_content)
 
         # 中文標點符號不應留在 $ 內部（如 $x=1。$ 轉為 $x=1$。）
         punct_match = re.search(r'([，。；！？、：]+)$', math_content)
@@ -1180,25 +1203,28 @@ PROMPT_STAGE_2_MAIN = """
 7. **advanced_supplement (進階延伸補充)**：
     - 與此題相關的跨章節聯想、學術延伸考點（無則填「無」）。
 
-【二、學科公式與 LaTeX 規範】
+【二、學科公式與 KaTeX 嚴格語法規範（前端渲染紅線，違反一律退件）】
 - 🚨【極度重要：LaTeX 安全傳輸與反斜線轉義規範】🚨
-  為了防止 JSON 傳輸與解析時 LaTeX 的反斜線 `\\` 被損毀、遺失 or 誤判為 JSON 控制字元（如 \\t, \\f, \\n），你必須在輸出所有 LaTeX 公式時，將所有 LaTeX 中的反斜線 \\ 替換為特殊的預留安全標記 __LTXS__！
-  - 例如：`\\frac{{1}}{{2}}` 必須寫成 `__LTXS__frac{{1}}{{2}}`。
-  - `\\theta` 必須寫成 `__LTXS__theta`。
-  - `\\rightarrow` 必須寫成 `__LTXS__rightarrow`。
-  - `\\text{{...}}` 寫成 `__LTXS__text{{...}}`。
-  - `\\begin{{matrix}}` 寫成 `__LTXS__begin{{matrix}}`。
-  - 🚨【絕對禁止】在公式中輸出 any 真正的單反斜線 `\\`，一律且強制使用 `__LTXS__`！
+  為了防止 JSON 傳輸與解析時反斜線 `\\` 被損毀、遺失或誤判為 JSON 控制字元（如 \\t, \\f, \\n），你必須在輸出所有 LaTeX/KaTeX 指令時，將所有反斜線 \\ 替換為預留安全標記 __LTXS__！
+  - 例如：`__LTXS__frac{{1}}{{2}}`、`__LTXS__theta`、`__LTXS__rightarrow`、`__LTXS__text{{...}}`、`__LTXS__begin{{aligned}}`。
+  - 🚨【絕對禁止】輸出任何真正的單反斜線 `\\`，一律強制使用 `__LTXS__`！
+- 🚨【KaTeX 相容性十大剛性禁令（前端使用標準 KaTeX 渲染）】🚨：
+  1. **定界符唯一規範**：行內公式一律使用單組 `$...$`（不可在內部出現換行 `\n`）；獨立公式一律使用 `$$...$$`（`$$...$$` 內部不可再嵌套 `$`）。**絕對禁止**使用 `__LTXS__(...__LTXS__)` 或 `__LTXS__[...__LTXS__]`！
+  2. **禁用未支援多行環境**：KaTeX 不支援 `align`、`align*`、`equation`、`equation*`、`eqnarray`、`split`、`gather`。多行對齊請一律使用 `__LTXS__begin{{aligned}}...__LTXS__end{{aligned}}` 或 `__LTXS__begin{{gathered}}...__LTXS__end{{gathered}}`（並包裹於 `$$...$$` 中，換行用 `__LTXS____LTXS__`）。
+  3. **禁用未支援巨集**：
+     - 角度與攝氏溫度請寫 `$30^__LTXS__circ$`、`$100^__LTXS__circ__LTXS__text{{C}}$`，**絕對禁止**使用 `__LTXS__degree`！
+     - 弧符號請寫 `__LTXS__widehat{{AB}}` 或 `__LTXS__overset{{__LTXS__frown}}{{AB}}`，**絕對禁止**使用 `__LTXS__overarc` 或 `__LTXS__overparen`！
+     - 文字請用 `__LTXS__text{{...}}`、粗體請用 `__LTXS__mathbf{{...}}`，禁用 `__LTXS__mbox` 與 `__LTXS__bold`。
+     - 化學式**絕對禁止**使用 `__LTXS__ce{{...}}`（未載入 mhchem 外掛會報紅字），請全面使用標準上下標與箭頭（如 `$Mg_{{(s)}} + 2HCl_{{(aq)}} __LTXS__rightarrow MgCl_{{2(aq)}} + H_{{2(g)}}$`、可逆反應 `__LTXS__rightleftharpoons`、離子電荷 `$Ca^{{2+}}$`）。
+  4. **配對完整性**：每個 `{{` 必有 `}}`；每個 `__LTXS__begin{{env}}` 必有 `__LTXS__end{{env}}`；每個 `__LTXS__left` 必有對應的 `__LTXS__right`（單側大括號或定積分上下限請使用虛擬配對 `__LTXS__right.` 或 `__LTXS__left.`）。
+  5. **中英文與標點隔離**：中文說明與全形標點（，。；：（））**必須放在 `$...$` 之外**（例如：`當 $x = 2$ 時，得 $y = 5$。`）；若公式內部（如分數或單位）必須夾帶中文或單位，必須用 `__LTXS__text{{...}}` 完整包裹。
+  6. **指數、下標與對數**：多字元上下標必須用大括號完整包裹（如 `$2^{{x+1}}$`、`$e^{{-x}}$`、`$a_{{n+1}}$`、`$__LTXS__log_{{2}} 3$`），嚴禁寫成 `$2^x+1$` 或 `$2^-x$`。
+  7. **分數雙參數**：`__LTXS__frac{{a}}{{b}}` 兩參數皆必加大括號，嚴禁寫成 `__LTXS__frac12` 或 `__LTXS__frac ab`。
+  8. **粗體不咬死公式**：寫 `**$x=1$**` 或保持空格分隔，嚴禁寫出 `$**x=1**$` 或在 `**...**` 內跨段塞入 `$$...$$`。
+  9. **非數學貨幣防混淆**：英文或公民／地理文本出現金額如 USD 500 時請勿隨意加上不成對 `$`。
+  10. **絕對禁止 Tab 縮排公式**，避免指令變形。
 - 🚨【極重要：Matplotlib 繪圖程式碼規範（防制語法崩潰）】🚨：
-  在任何生成的 Python 繪圖程式碼（如用於產生圖表的腳本）中，若字串、圖例（legend）或標籤（label）包含 any LaTeX 數學公式（如 `\\in`, `\\frac`），**必須將該字串聲明為 Python 原始字串（raw string）**，即在字串前加上 `r` 前綴（例如：`r'參數 $a \\in [-\\frac{{1}}{{2}}, 1]$ 之覆蓋區域'`），**絕對禁止**使用一般字串，否則會因反斜線轉義（如 `\\f` 變成換頁符）導致腳本語法崩潰或 Matplotlib 解析失敗！
-- 嚴格遵守標準 LaTeX 語法。
-- 🚨【指數與冪次 LaTeX 規範】：當表示指數函數、高次冪或含有多個字元的上標（如 2 的 x+1 次方，或 e 的 -x 次方）時，**必須**將整個指數/上標部分用 LaTeX 的大括號 `{{}}` 完整包裹，例如寫成 `$2^{{x+1}}$`、`$e^{{-x}}$`，**絕對禁止**寫成 `$2^x+1$` 或 `$2^-x$`（這會被渲染/解讀為 $2^x + 1$ 或 $2^- \\cdot x$，造成嚴重的學術邏輯與網頁渲染錯誤）。在非 LaTeX 純文字語境下，必須使用括號表示，如 `2^(x+1)`。
-- 🚨【化學式專屬指令】：所有化學反應式必須使用 LaTeX 格式。
-  - 務必使用下標語法，例如：$Mg_{{(s)}} + 2HCl_{{(aq)}} __LTXS__rightarrow MgCl_{{2(aq)}} + H_{{2(g)}}$。
-  - 嚴禁使用 ->，必須使用 __LTXS__rightarrow 或 __LTXS__ce{{->}}。
-  - 所有離子電荷必須使用上標，例如：$Ca^{{2+}}$。
-- 絕對禁止使用 Tab 鍵縮排公式，防止 __LTXS__text 變形損毀。
-- 所有變數與數值必須嚴格包裹在 $...$ 或 $$...$$ 之中。
+  任何生成的 Python 繪圖程式碼中，若字串包含任何 LaTeX 數學公式（如 `\\in`, `\\frac`），**必須加上 `r` 前綴聲明為原始字串**（如 `r'參數 $a \\in [-\\frac{{1}}{{2}}, 1]$'`），且 `$ ... $` 內嚴禁包含中文字元！
 
 【三、文理雙軌客觀難度量化矩陣規範 (1-10分，嚴禁隨意給分)】
 為了確保所有學科（文科、理科）難度評分絕對客觀公正，你【必須】依據當前學科屬性，對以下四個維度打分並加總作為最終的 `difficulty_level`（1~10分）：
@@ -1356,8 +1382,12 @@ PROMPT_STAGE_3_VALIDATOR = """
     - 嚴厲拒絕「邏輯斷層與硬湊」：若詳解算到一半算不出結果，卻突然寫出「故得到 X」或「為了符合答案所以...」等強湊偽邏輯，必須退回。
     - 🚨【嚴厲拒絕「為迎合答案而硬凹」】：若詳解為了迎合錯誤的/讀錯的官方答案，在證明該選項在數學上絕對錯誤之後，卻強行塞入「但考量官方答案包含此選項，故視為正確」等顛倒黑白、毫無學術原則的文字，**你必須判定為 is_valid = false**，並在批判中嚴厲指出此點，逼退 AI 進行重解或促使系統啟動學術仲裁！
     - 🚨【選填題逗號格式校驗】：若本題為選填題，其官方答案已格式化為逗號分隔的形式（例如 `-,4,3`），請嚴格校驗 AI 所求得的最終各項數值（例如 $a=-4$, $b=3$）是否與該畫卡格子答案完全一致。若數值正確但表示形式有誤，或 AI 因為看不懂逗號格式而硬湊，請判定為不通過並要求修正。
-    2. **LaTeX 閉合與安全性**：
-    - 檢查詳解中所有的 LaTeX 語法。任何未閉合的 `$` 符號、不完整的大括號 `}}` 或未轉義的特殊字元，必須退回修正，避免前端系統排版崩潰。
+    2. **KaTeX 嚴格語法閉合與相容性審查（必查）**：
+    - 檢查題意、解題思路、詳解與選項分析中所有公式是否嚴格符合 KaTeX 規範：
+      * 不得出現未閉合 `$` / `}}`、行內 `$...$` 換行、或 `\\(...\\)` / `\\[...\\]`。
+      * 不得出現 KaTeX 禁用語法：`align` / `equation` / `eqnarray` / `gather` 環境（應改為 `aligned` / `gathered`）、`\degree`（應為 `^\circ`）、`\overarc` / `\overparen`、`\ce{{`、未配對的 `\left` / `\right`。
+      * 不得將全形中文標點或大段中文直接裸露寫進 `$...$` 內（須移出 `$` 或包入 `\text{{...}}`）。
+      * 違反任一項皆必須判定 `is_valid = false` 並於 `error_critique` 精確指出錯處！
 3. **選項與手寫標準對位（極嚴格審查）**：
         - 對於選擇題（單選與多選）或有提供選項的選填題，你【必須】核對詳解中是否對 `options` 中的**每一個選項標籤（如 1, 2, 3 或 A, B, C）**都進行了獨立、單獨的剖析？
         - **【絕對退件限制】**：若詳解只給出了整體的數學推導，而**漏掉了任何一個選項標籤的獨立剖析**（即沒有寫出 `- **(標籤)**` 的剖析結構），你【必須】判定其為 `is_valid = false` 並在 `error_critique` 中指出其漏掉分析的選項。
@@ -1691,12 +1721,12 @@ class FreeTierKey:
         self.model_rpd_exhausted = {m: exp for m, exp in self.model_rpd_exhausted.items() if now < exp}
         return len(self.model_rpd_exhausted) >= 5
     
-    def get_client(self, custom_base_url: Optional[str] = None) -> genai.Client:
-        """複用並快取 Client，防範長執行過程中的資源洩漏 (具備執行緒安全鎖)"""
-        proxy_key = custom_base_url or "direct"
+    def get_client(self, custom_base_url: Optional[str] = None, timeout_ms: int = 180_000) -> genai.Client:
+        """依任務類型動態複用並快取不同 Timeout 的 Client（支援 Hydrogen 長思考 360s）"""
+        proxy_key = f"{custom_base_url or 'direct'}_{timeout_ms}"
         with self.cache_lock:
             if proxy_key not in self.clients_cache:
-                http_opts = types.HttpOptions(timeout=180_000)
+                http_opts = types.HttpOptions(timeout=timeout_ms)
                 if custom_base_url:
                     http_opts.base_url = custom_base_url
                 self.clients_cache[proxy_key] = genai.Client(api_key=self.api_key, http_options=http_opts)
@@ -3349,7 +3379,16 @@ class GeminiFreeTierManager:
                 key.mark_model_rate_limited(model, cooldown_seconds=40.0)
                 logging.info(f"⏳ [獨立模型降溫] 金鑰 {key.api_key[:8]}... 僅對模型 {model} 冷卻 40 秒，其他模型額度完全保留！")
 
-    def generate_with_retry(self, contents, response_schema, temperature=0.2, max_attempts=30, preferred_model: Optional[str] = None, enable_thinking: bool = True, thinking_level: str = "HIGH", task_desc: str = "", provider: str = "google"):
+    def has_healthy_model(self, model_name: str) -> bool:
+        """檢查特定高階模型（如 gemini-4-hydrogen）目前是否還有未耗盡 RPD 的可用金鑰"""
+        now_t = time.time()
+        with self.lock:
+            return any(
+                not k.is_disabled and not k.is_model_rpd_exhausted(model_name, now_t)
+                for k in self.keys
+            )
+
+    def generate_with_retry(self, contents, response_schema, temperature=0.2, max_attempts=30, preferred_model: Optional[str] = None, enable_thinking: bool = True, thinking_level: str = "HIGH", task_desc: str = "", provider: str = "google", allowed_models: Optional[List[str]] = None):
         # === 架構：若指定為 Groq，則將任務路由給 DeepSeek-R1 / Qwen ===
         if provider == "groq":
             return self._generate_with_groq(contents, response_schema, temperature, max_attempts, preferred_model, task_desc)
@@ -3360,30 +3399,34 @@ class GeminiFreeTierManager:
             self.model_dispatch_counter += 1
             dispatch_offset = self.model_dispatch_counter
 
-        # 🚨 若有指定 preferred_model 且為 Tier 1，則以該模型起手；否則依計數器在包含 Gemini 4 Hydrogen 的主力模型群中均勻滾動
-        all_usable_models = [m for m in self.models if m in [
-            "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", 
-            "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
-            "gemini-2.5-flash"
-        ]]
-        
-        if preferred_model and preferred_model in self.models:
-            start_model = preferred_model
+        if allowed_models:
+            # 嚴格限制模型池（例如 10~15 題大批量僅限百萬 Token 的 gemini-4-hydrogen 承接，防掉入 65k 截斷）
+            candidate_models = [m for m in allowed_models if m in self.models]
+            if not candidate_models:
+                return None, "mega_batch_unavailable"
         else:
-            start_model = all_usable_models[dispatch_offset % len(all_usable_models)]
-
-        candidate_models = [start_model] + [m for m in self.models if m != start_model]
+            all_usable_models = [m for m in self.models if m in [
+                "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", 
+                "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+                "gemini-2.5-flash"
+            ]]
+            if preferred_model and preferred_model in self.models:
+                start_model = preferred_model
+            else:
+                start_model = all_usable_models[dispatch_offset % len(all_usable_models)]
+            candidate_models = [start_model] + [m for m in self.models if m != start_model]
 
         estimated_tokens = self.estimate_tokens(contents)
         attempts = 0
         
-        # 🚀 動態深度：根據手頭 Key 總數動態設定容忍次數，確保 34 把 Key 能被充分輪詢！
         num_keys = max(1, len(self.keys))
         max_attempts = max(max_attempts, min(num_keys, 35))
-        RETRIES_PER_MODEL = max(6, num_keys // 2)
+        if allowed_models:
+            # 限定模型（大批量）若短時間等不到槽位或連碰幾次重試，快速退回拆小批給一般模型，避免死等
+            max_attempts = min(max_attempts, 8)
+        cooldown_waits = 0
 
         while attempts < max_attempts:
-            # 🚀 瀑布流階梯調度：優先尋找最高算力模型，若 3.7 都在冷卻中，0 秒切換至 3.6/3.5 接力！
             client, model, key_obj = None, None, None
             for model_cand in candidate_models:
                 cl, md, ko = self.get_current_resource_for_model(model_cand, estimated_tokens=estimated_tokens)
@@ -3399,6 +3442,9 @@ class GeminiFreeTierManager:
                         for k in self.keys for m in candidate_models
                     )
                 if all_dead_or_rpd:
+                    if allowed_models:
+                        # 僅限定模型耗盡（例如只有 Hydrogen 用完），立刻回報讓外層拆批改用 65k 梯隊
+                        return None, "mega_batch_unavailable"
                     has_imgs = any(isinstance(c, Image.Image) for c in contents) if isinstance(contents, list) else False
                     if not has_imgs:
                         res_fb, _ = self._generate_with_universal_fallback(
@@ -3407,8 +3453,15 @@ class GeminiFreeTierManager:
                         if res_fb:
                             return res_fb, None
                     raise RPDExhaustedException("所有可用金鑰與模型之每日配額 (RPD) 皆已耗盡或失效！")
-                logging.info("⏳ [全梯隊滿載] 所有模型額度短暫冷卻中，等待 1.5 秒...")
-                smart_sleep(1.5)
+
+                cooldown_waits += 1
+                if allowed_models and cooldown_waits > 9:
+                    # 大批量等待超過 ~18 秒仍滿載，不乾等，立刻拆小批分流到 3.8/3.7/3.6/3.5
+                    logging.info("⚡ [大批量快速分流] Hydrogen 全金鑰短暫滿載逾 18 秒，改採拆小批並發消化！")
+                    return None, "mega_batch_unavailable"
+
+                logging.info("⏳ [全梯隊滿載] 模型額度短暫冷卻中，等待 2.0 秒...")
+                smart_sleep(2.0)
                 attempts += 1
                 continue
 
@@ -3438,13 +3491,14 @@ class GeminiFreeTierManager:
 
                 desc_str = f" {task_desc}" if task_desc else ""
                 
-                # 🚀 動態載入該模型專屬的 Token 上限
-                model_max_tokens = self.model_token_limits.get(model, 65536)
+                # 🚀 動態載入模型上限：gemini-4-hydrogen 預設百萬 Token (1,000,000)，其餘一般模型 65,536
+                default_tok_cap = 1000000 if "gemini-4" in model else 65536
+                model_max_tokens = self.model_token_limits.get(model, default_tok_cap)
                 
                 chosen_proxy = self.get_next_proxy_url()
                 proxy_label = chosen_proxy.split('//')[-1].split('/')[0] if chosen_proxy else "Direct_Google"
                 
-                print(f"🔹{desc_str} 嘗試使用模型 {model} (Proxy: {proxy_label}) (金鑰: {key_obj.api_key[:8]}...) (第 {attempts + 1} 次嘗試)...", flush=True)
+                print(f"🔹{desc_str} 嘗試使用模型 {model} (Token上限:{model_max_tokens} | Proxy:{proxy_label}) (金鑰:{key_obj.api_key[:8]}...) (第 {attempts + 1} 次嘗試)...", flush=True)
                 self.print_keys_status()
 
                 gen_config = types.GenerateContentConfig(
@@ -3457,7 +3511,9 @@ class GeminiFreeTierManager:
                 if thinking_config:
                     gen_config.thinking_config = thinking_config
 
-                active_client = key_obj.get_client(chosen_proxy)
+                # 針對大批量與 XHIGH 深度思考動態給予 360s HTTP Timeout，避免長考中途斷線
+                req_timeout_ms = 360_000 if ("gemini-4" in model and ("XHIGH" in thinking_level.upper() or "大Batch" in task_desc)) else 180_000
+                active_client = key_obj.get_client(chosen_proxy, timeout_ms=req_timeout_ms)
 
                 # ⏱️ 開始度量 API 延遲
                 api_t0 = time.time()
@@ -3577,11 +3633,16 @@ class GeminiFreeTierManager:
                             candidate_models.remove(model)
                             candidate_models.append(model)
                     
+                    if allowed_models and attempts >= 2:
+                        # 大批量遇 504/524 代理逾時或伺服器過載，立刻回報拆半批處理，不硬撞超時牆！
+                        logging.warning(f"⚡ [大批量逾時退避 HTTP {e.code}] 立即通知外層縮小批次重新派發！")
+                        return None, "mega_batch_unavailable"
+
                     chosen_proxy = self.get_next_proxy_url()
                     next_model_hint = f"，模型【{model}】熔斷冷卻 60 秒，自動切換至【{candidate_models[0] if candidate_models else '備援'}】"
 
                     # 2. 外部備援大模型接管（無附圖時提早於第 2 次 503 即切換）
-                    if attempts >= 2 and not has_pil_images:
+                    if attempts >= 2 and not has_pil_images and not allowed_models:
                         res_fallback, _ = self._generate_with_universal_fallback(contents, response_schema, temperature, task_desc=f"{task_desc} [503熔斷備援接管]")
                         if res_fallback: return res_fallback, None
 
@@ -3626,7 +3687,7 @@ class GeminiFreeTierManager:
                     if is_token_limit_error:
                         current_limit = self.model_token_limits.get(model, 65536)
                         # 只有在 Google 明確指出 Token 上限時才進行精準匹配與學習
-                        match = re.search(r'(?:<=|between \d+ and|less than or equal to|maximum allowed|limit of)\s*(\d{4,5})', err_str)
+                        match = re.search(r'(?:<=|between \d+ and|less than or equal to|maximum allowed|limit of)\s*(\d{4,7})', err_str)
                         if match:
                             new_limit = int(match.group(1))
                             logging.warning(f"🎯 [Token上限學習] 模型 {model} 真實上限為 {new_limit} tokens！")
@@ -5758,8 +5819,8 @@ class ExamParser:
                 temperature=0.0,
                 preferred_model="gemini-4-hydrogen",
                 enable_thinking=True,
-                thinking_level="HIGH",
-                task_desc="[終極學術仲裁 (Gemini 4 Hydrogen)]"
+                thinking_level="XHIGH",
+                task_desc="[終極學術仲裁 (Gemini 4 Hydrogen XHIGH)]"
             )
             
             if res:
@@ -7689,9 +7750,24 @@ class ExamParser:
         subject_rubric = SUBJECT_DIFFICULTY_RUBRICS.get(subject, GENERAL_DIFFICULTY_RUBRIC)
 
         # =========================================================
-        # 【第二、三階段】：滑動窗口批次詳解、審查與中斷點續傳
+        # 【第二、三階段】：Hydrogen 百萬 Token 大批量調配 ＋ 65k 備援自動縮容
         # =========================================================
-        active_batch_size = 1 
+        def compute_target_batch_size() -> int:
+            if is_soft_stop_reached():
+                # 進入 3h55m 收尾緩衝區：縮小批次，確保手頭題目能於 4h 硬限制前順利落地
+                return 2
+            if self.ai_manager.has_healthy_model("gemini-4-hydrogen"):
+                if "國寫" in clean_subj_name:
+                    return 2
+                if any(s in clean_subj_name for s in ["數學", "數A", "數B", "數甲", "數乙", "物理", "化學"]):
+                    return 7  # 數理計算題搭配 XHIGH/HIGH 思考，一次 7 題兼具極致推導與速度
+                if any(s in clean_subj_name for s in ["生物", "地科", "地球科學", "自然", "社會"]):
+                    return 10
+                return 13     # 國/英/歷/地/公 一次 10~15 題，最大化 Hydrogen 百萬 Token 效率
+            return 1 if (is_stem or "國寫" in clean_subj_name) else self.get_initial_batch_size(subject)
+
+        active_batch_size = compute_target_batch_size()
+        max_mega_cap = active_batch_size 
         max_single_attempts = 8
         max_rechecks = 8
 
@@ -7904,6 +7980,7 @@ class ExamParser:
                     for idx_field in ["search_keywords", "scenario_themes", "visual_elements", "colloquial_aliases"]:
                         raw_vals = matched_exp.get(idx_field, [])
                         q[idx_field] = list(dict.fromkeys(str(v).strip() for v in raw_vals if str(v).strip())) if isinstance(raw_vals, list) else []
+                    q["schema_audit_ver"] = "v2_katex_kw"
                     
                     # 6. 標準答案對齊：若原本 answer 缺失，補齊為詳解本答案
                     official_clean = clean_ocr_answer_format(matched_exp.get("answer", ""))
@@ -8134,41 +8211,68 @@ class ExamParser:
                     try: q_num_int = int(re.sub(r'\D', '', str(task_q_num)) or 1)
                     except Exception: q_num_int = 1
 
-                    item_retry = current_batch[0].get("retry_count", 0)
+                    cur_len = len(current_batch)
                     override_model = current_batch[0].get("preferred_fallback_model")
+                    allowed_stage2_models = None
+                    has_batch_hard_stem = any(
+                        any(s in str(it["q_data"].get("sub_subject", clean_subj_name)) for s in ["數", "物", "化"])
+                        or it["q_data"].get("question_type") in ["簡答題", "混合題", "繪圖作圖題"]
+                        for it in current_batch
+                    )
+                    has_batch_high_cog = has_batch_hard_stem or any(
+                        len(str(it["q_data"].get("shared_context", ""))) > 80
+                        or any(k in (str(it["q_data"].get("question_text", "")) + str(it["q_data"].get("shared_context", ""))) for k in ["憲法", "刑法", "民法", "文言", "史料"])
+                        for it in current_batch
+                    )
 
-                    if override_model:
+                    if override_model and cur_len == 1:
                         dynamic_stage2_model = override_model
                         target_thinking_level = "LOW"
                         use_thinking = "lite" not in override_model
-                    elif is_high_cognitive:
-                        # 🚀 旗艦雙軌分流：讓最新且速度快的 gemini-4-hydrogen 與 3.7/3.5 交替分擔高認知題目，最大化免費額度吞吐量
-                        if q_num_int % 3 == 0:
-                            dynamic_stage2_model = "gemini-4-hydrogen"
-                        elif q_num_int % 3 == 1:
-                            dynamic_stage2_model = "gemini-3.7-flash"
+                    elif cur_len >= 4:
+                        # 🚀 百萬 Token 專屬大批量模式：鎖定 gemini-4-hydrogen 並依難度動態選用 XHIGH / HIGH / MEDIUM
+                        dynamic_stage2_model = "gemini-4-hydrogen"
+                        allowed_stage2_models = ["gemini-4-hydrogen"]
+                        use_thinking = True
+                        if has_batch_hard_stem and cur_len <= 8 and not is_soft_stop_reached():
+                            target_thinking_level = "XHIGH"
+                        elif has_batch_high_cog:
+                            target_thinking_level = "HIGH"
                         else:
-                            dynamic_stage2_model = "gemini-3.5-flash"
-                        target_thinking_level = "HIGH" if (is_hybrid_or_handwritten or is_stem_hard) else "LOW"
+                            target_thinking_level = "MEDIUM"
+                        # 注入大批量完整輸出強制規範
+                        batch_contents[0] = (
+                            f"🚨【大批量一次性精解鐵律（本批共 {cur_len} 題）】🚨：\n"
+                            f"你必須在 `solutions` 陣列中依序完整產出第 1 至第 {cur_len} 題的詳細名師解析、選項逐項分析與 4 個檢索關鍵字欄位，"
+                            f"總計必須剛好 {cur_len} 個元素，絕對嚴禁跳題、合併或省略任何一題！\n\n"
+                        ) + batch_contents[0]
+                    elif has_batch_hard_stem:
+                        # 小批硬核理科：Hydrogen 用 XHIGH 追求極致精緻推導；其餘模型用 HIGH
+                        dynamic_stage2_model = "gemini-4-hydrogen" if (q_num_int % 2 == 0 and self.ai_manager.has_healthy_model("gemini-4-hydrogen")) else tier1_pool[q_num_int % len(tier1_pool)]
+                        target_thinking_level = "XHIGH" if ("gemini-4" in dynamic_stage2_model and not is_soft_stop_reached()) else "HIGH"
+                        use_thinking = True
+                    elif has_batch_high_cog:
+                        dynamic_stage2_model = "gemini-4-hydrogen" if (q_num_int % 3 == 0 and self.ai_manager.has_healthy_model("gemini-4-hydrogen")) else tier1_pool[q_num_int % len(tier1_pool)]
+                        target_thinking_level = "HIGH"
                         use_thinking = True
                     else:
-                        # 一般文意理解、選擇題，在 gemini-4-hydrogen (LOW 思考) 與 3.5-flash 間輪替，快速產出
-                        dynamic_stage2_model = "gemini-4-hydrogen" if (q_num_int % 2 == 0) else "gemini-3.5-flash"
-                        target_thinking_level = "LOW"
-                        use_thinking = False
+                        dynamic_stage2_model = "gemini-4-hydrogen" if (q_num_int % 2 == 0 and self.ai_manager.has_healthy_model("gemini-4-hydrogen")) else "gemini-3.5-flash"
+                        target_thinking_level = "MEDIUM" if "gemini-4" in dynamic_stage2_model else "LOW"
+                        use_thinking = "gemini-4" in dynamic_stage2_model
 
+                    batch_tag = f"大Batch:{cur_len}題|" if cur_len >= 4 else ""
                     solutions_dict, s_err = self.ai_manager.generate_with_retry(
-                        contents=batch_contents, 
+                        contents=batch_contents,
                         response_schema=QuestionSolutionBatch,
                         temperature=0.3,
-                        preferred_model=dynamic_stage2_model,  
+                        preferred_model=dynamic_stage2_model,
                         provider="google",
                         enable_thinking=use_thinking,
                         thinking_level=target_thinking_level,
-                        task_desc=f"{paper_tag} [解題 ({dynamic_stage2_model}|思考:{target_thinking_level})]"
+                        task_desc=f"{paper_tag} [{batch_tag}解題 ({dynamic_stage2_model}|思考:{target_thinking_level})]",
+                        allowed_models=allowed_stage2_models
                     )
                     
-                    # 🚨 核心優化：將 Stage 2 生成的所有詳解結果遞迴且全面地轉為繁體中文，阻斷簡體字存入資料庫
                     if solutions_dict:
                         solutions_dict = s2t_recursive(solutions_dict)
                     valid_batch = []
@@ -8176,32 +8280,42 @@ class ExamParser:
                     salvaged_solutions = []
                     new_batch_size = batch_size
 
-                    # 🚨 動態自癒縮減與擷取已完善題目 🚨
-                    if s_err in ["json_decode_error", "partial_success"]:
+                    if s_err == "mega_batch_unavailable":
+                        # Hydrogen 滿載／RPD 耗盡／代理逾時 ➔ 不計入重試懲罰，直接拆半或降回 65k 模型安全小批
+                        failed_batch = current_batch
+                        new_batch_size = max(2, cur_len // 2) if self.ai_manager.has_healthy_model("gemini-4-hydrogen") else (1 if is_stem else 2)
+                        logging.info(f"🔀 [智能拆批降級] {cur_len} 題大批量即時調整為每批 {new_batch_size} 題，確保零卡頓消化！")
+                    elif s_err in ["json_decode_error", "partial_success"]:
                         salvaged_solutions = solutions_dict.get('solutions', []) if solutions_dict else []
                         salvaged_count = len(salvaged_solutions)
-                        
                         if salvaged_count > 0:
-                            logging.info(f"🦸‍♂️ [救援成功] 從截斷的 JSON 中成功救回 {salvaged_count} 題已完善的詳解！")
+                            logging.info(f"🦸‍♂️ [救援成功] 從截斷的 JSON 中成功救回 {salvaged_count}/{cur_len} 題已完善的詳解！")
                             valid_batch = current_batch[:salvaged_count]
                             failed_batch = current_batch[salvaged_count:]
-                            new_batch_size = max(1, batch_size - 1)
+                            new_batch_size = max(2, salvaged_count) if cur_len >= 4 else max(1, batch_size - 1)
                         else:
-                            logging.warning(f"⚠️ [JSON截斷] 無法救回任何完整題目，批次大小縮減為 {max(1, batch_size - 1)} 重新嘗試...")
+                            logging.warning(f"⚠️ [JSON截斷] 無法救回完整題目，批次自動減半為 {max(1, cur_len // 2)}...")
                             failed_batch = current_batch
-                            new_batch_size = max(1, batch_size - 1)
-                    elif not solutions_dict or 'solutions' not in solutions_dict:
+                            new_batch_size = max(1, cur_len // 2)
+                    elif not solutions_dict or not solutions_dict.get('solutions'):
                         failed_batch = current_batch
+                        if cur_len >= 4:
+                            new_batch_size = max(2, cur_len // 2)
                     else:
-                        valid_batch = current_batch
-                        salvaged_solutions = solutions_dict['solutions']
+                        salvaged_solutions = solutions_dict['solutions'][:cur_len]
+                        if len(salvaged_solutions) < cur_len:
+                            valid_batch = current_batch[:len(salvaged_solutions)]
+                            failed_batch = current_batch[len(salvaged_solutions):]
+                            new_batch_size = max(2, len(salvaged_solutions)) if cur_len >= 4 else max(1, batch_size - 1)
+                        else:
+                            valid_batch = current_batch
                     
-                    # 🚨 [卡題快速降級與放行]：單題若失敗超過 2 次，強制降級由 3.5-Lite 接管；超過上限則安全保留 partial，不卡死全卷！
+                    # 🚨 單題重試懲罰：如果是大批量主動拆批 (mega_batch_unavailable) 不扣減 retry_count
                     for item in failed_batch:
-                        item["retry_count"] += 1
-                        if item["retry_count"] >= 2:
-                            # 失敗兩次以上，強制指派 3.5-flash-lite 與關閉思考，追求秒級成功率
-                            item["preferred_fallback_model"] = "gemini-3.5-flash-lite"
+                        if s_err != "mega_batch_unavailable":
+                            item["retry_count"] += 1
+                            if item["retry_count"] >= 2 and cur_len == 1:
+                                item["preferred_fallback_model"] = "gemini-3.5-flash-lite"
 
                         if item["retry_count"] >= max_single_attempts:
                             logging.warning(f"⚠️ 題號 {item['q_data'].get('question_number')} 屢次請求失敗，先保留於 partial 暫存，不阻塞後續題目與試卷！")
@@ -8506,18 +8620,64 @@ class ExamParser:
                                 except Exception:
                                     pass
                     
-                    dynamic_val_model = tier1_pool[(q_num_int + 1) % len(tier1_pool)]
+                    use_hydro_val = len(valid_batch) >= 4 and self.ai_manager.has_healthy_model("gemini-4-hydrogen")
+                    dynamic_val_model = "gemini-4-hydrogen" if use_hydro_val else tier1_pool[(q_num_int + 1) % len(tier1_pool)]
+                    val_allowed = ["gemini-4-hydrogen"] if use_hydro_val else None
+                    val_think_lvl = "MEDIUM" if use_hydro_val else "LOW"
 
                     try:
                         val_dict, val_err = self.ai_manager.generate_with_retry(
-                            contents=validator_contents, 
+                            contents=validator_contents,
                             response_schema=SolutionValidatorBatch,
-                            temperature=0.0, 
-                            preferred_model=dynamic_val_model, 
-                            provider="google", 
+                            temperature=0.0,
+                            preferred_model=dynamic_val_model,
+                            provider="google",
                             enable_thinking=True,
-                            task_desc=f"{paper_tag} [Gemini 審查 ({dynamic_val_model})]"
+                            thinking_level=val_think_lvl,
+                            task_desc=f"{paper_tag} [Gemini 審查 ({dynamic_val_model}|思考:{val_think_lvl})]",
+                            allowed_models=val_allowed
                         )
+                        # 若 Hydrogen 大批量審查暫不可用，自動拆成最多 3 題一小組交由 65k 梯隊分片驗收，絕不溢出
+                        if (val_dict is None or val_err == "mega_batch_unavailable") and len(valid_batch) > 3:
+                            merged_vals = []
+                            for v_start in range(0, len(valid_batch), 3):
+                                v_end = min(len(valid_batch), v_start + 3)
+                                sub_intro = ""
+                                for sub_i in range(v_start, v_end):
+                                    sub_qd = valid_batch[sub_i]["q_data"]
+                                    sub_sd = salvaged_solutions[sub_i]
+                                    sub_opts = "\n".join([f"- ({opt.get('key')}) {opt.get('value')}" for opt in sub_qd.get('options', [])]) or "無"
+                                    sub_intro += f"\n=== 待審查第 {sub_i - v_start + 1} 題 ===\n題號：{sub_qd['question_number']}\n共同背景：{sub_qd.get('shared_context', '無')}\n題目：{sub_qd['question_text']}\n原始給定選項：\n{sub_opts}\n官方答案：【{sub_qd['answer']}】\n【完整解法與另解】：\n{sub_sd.get('detailed_solution', '')}\n【選項深入剖析】：\n{sub_sd.get('options_analysis', '')}\n"
+                                sub_prompt = llama_cot_instruction + PROMPT_STAGE_3_VALIDATOR.format(validator_batch_intro=sub_intro)
+                                sub_imgs = []
+                                sub_contents = [sub_prompt]
+                                try:
+                                    for sub_i in range(v_start, v_end):
+                                        for ip in valid_batch[sub_i]["q_data"].get('image_paths', []):
+                                            if os.path.exists(ip):
+                                                im_s = Image.open(ip)
+                                                sub_imgs.append(im_s)
+                                                sub_contents.append(im_s)
+                                    sub_res, sub_err = self.ai_manager.generate_with_retry(
+                                        contents=sub_contents,
+                                        response_schema=SolutionValidatorBatch,
+                                        temperature=0.0,
+                                        preferred_model=tier1_pool[1 % len(tier1_pool)],
+                                        provider="google",
+                                        enable_thinking=True,
+                                        thinking_level="LOW",
+                                        task_desc=f"{paper_tag} [分片審查 {v_start+1}~{v_end}]"
+                                    )
+                                finally:
+                                    for im_s in sub_imgs:
+                                        try: im_s.close()
+                                        except Exception: pass
+                                if sub_res and sub_res.get("validators"):
+                                    merged_vals.extend(sub_res["validators"][:v_end - v_start])
+                                else:
+                                    merged_vals.extend([{"is_valid": False, "error_critique": "分片審查失敗"}] * (v_end - v_start))
+                            val_dict = {"validators": merged_vals}
+                            val_err = None
                     finally:
                         for im_v in val_opened_imgs:
                             try: im_v.close()
@@ -8797,6 +8957,7 @@ class ExamParser:
                                 for cat_s in q_data.get("topic_categories", []):
                                     fallback_kw.extend([p for p in str(cat_s).split("_") if p and p not in ("必修", "選修")])
                                 q_data["search_keywords"] = list(dict.fromkeys(k for k in fallback_kw if k))
+                            q_data["schema_audit_ver"] = "v2_katex_kw"
 
                             with queue_lock:
                                 if '_cropped_pil_images' in q_data:
@@ -8878,11 +9039,28 @@ class ExamParser:
             while True:
                 to_submit = []
                 with queue_lock:
-                    # 🚀 修正：持鎖期間只做資料列佇列取出，絕不呼叫 time.sleep 阻塞全域鎖
-                    while len(task_queue) > 0 and (len(futures) + len(to_submit)) < max_workers:
-                        current_batch = task_queue[:active_batch_size]
-                        task_queue = task_queue[active_batch_size:]
-                        to_submit.append(current_batch)
+                    # 3h55m 軟著陸緩衝期：停止派發新題目，專注等已送出的大批量順利算完寫盤
+                    if not is_soft_stop_reached():
+                        # 動態調整當前目標批次（若超過軟上限或 Hydrogen 耗盡會自動收斂）
+                        target_b_limit = min(active_batch_size, compute_target_batch_size())
+                        while len(task_queue) > 0 and (len(futures) + len(to_submit)) < max_workers:
+                            # 智慧打包：在目標題數內，同時控制單批總附圖 <= 8 張、總字元 <= 24000 字，防止 Payload 過重超時
+                            current_batch = []
+                            batch_img_cnt = 0
+                            batch_char_cnt = 0
+                            while task_queue and len(current_batch) < target_b_limit:
+                                cand = task_queue[0]["q_data"]
+                                cand_imgs = len(cand.get("image_paths") or [])
+                                cand_chars = len(str(cand.get("question_text", ""))) + len(str(cand.get("shared_context", "")))
+                                if current_batch and (batch_img_cnt + cand_imgs > 8 or batch_char_cnt + cand_chars > 24000):
+                                    break
+                                current_batch.append(task_queue.pop(0))
+                                batch_img_cnt += cand_imgs
+                                batch_char_cnt += cand_chars
+                            if current_batch:
+                                to_submit.append(current_batch)
+                            else:
+                                break
 
                 # 🚀 在鎖外提交任務，並加入微延遲打散併發發送，防止 IP 級 429
                 for batch in to_submit:
@@ -8904,7 +9082,9 @@ class ExamParser:
                         with queue_lock:
                             if new_batch_size < active_batch_size:
                                 active_batch_size = new_batch_size
-                            # 將重試題目插回佇列最前方
+                            elif not retry_items and self.ai_manager.has_healthy_model("gemini-4-hydrogen") and active_batch_size < max_mega_cap:
+                                # 連續穩定成功且 Hydrogen 健康時，平滑回升批次大小（AIMD 爬坡恢復）
+                                active_batch_size = min(max_mega_cap, active_batch_size + 1)
                             task_queue = retry_items + task_queue
                     except RPDExhaustedException as ree:
                         logging.warning(f"🛑 [偵測到額度耗盡] 執行緒回報每日配額已用盡。準備安全中斷目前考卷任務...")
@@ -9705,7 +9885,7 @@ def process_single_ticket_rerun(ticket: dict, parser: ExamParser, target_dirs: L
         logging.info("🧠 正在調用旗艦大模型執行單題名師級解析重生...")
         sol_batch, _ = parser.ai_manager.generate_with_retry(
             contents=contents, response_schema=QuestionSolutionBatch,
-            temperature=0.2, preferred_model="gemini-4-hydrogen", enable_thinking=True, thinking_level="HIGH", task_desc=f"[工單旗艦重跑 {uid} (Gemini 4 Hydrogen)]"
+            temperature=0.2, preferred_model="gemini-4-hydrogen", enable_thinking=True, thinking_level="XHIGH", task_desc=f"[工單旗艦重跑 {uid} (Gemini 4 Hydrogen XHIGH)]"
         )
     finally:
         for im in opened_ticket_imgs:
@@ -9715,11 +9895,12 @@ def process_single_ticket_rerun(ticket: dict, parser: ExamParser, target_dirs: L
     if sol_batch and 'solutions' in sol_batch and sol_batch['solutions']:
         sol = s2t_recursive(sol_batch['solutions'][0])
         
-        # 覆寫並清洗格式
+        # 覆寫並清洗格式並標記新版規則完成戳記
         target_q.update(sol)
         if sug_ans: target_q["answer"] = sug_ans
         if sug_type: target_q["question_type"] = sug_type
         pre_validate_format(target_q, sol)
+        target_q["schema_audit_ver"] = "v2_katex_kw"
         
         # 產生變更比對日誌 (Diff)
         if str(old_q.get('answer')).strip() != str(target_q.get('answer')).strip():
@@ -9775,7 +9956,378 @@ def execute_all_pending_tickets(parser: ExamParser, target_dirs: List[str], outp
         # 🚨 即使遇到超時中斷，也必定將已成功修復的工單狀態寫回磁碟！
         with open(TICKETS_FILE, "w", encoding="utf-8") as tf:
             json.dump(tickets, tf, ensure_ascii=False, indent=4)
-        
+
+# =========================================================================
+# 🧹 舊有題目漸進式 AI 巡檢引擎（每次 10~30 題：嚴格 KaTeX 修復 + 新架構欄位補齊）
+# =========================================================================
+KATEX_AUDIT_STATE_FILE = "katex_audit_state.json"
+LEGACY_SCHEMA_VERSION = "v2_katex_kw"
+
+class LegacyQuestionUpgrade(BaseModel):
+    katex_modified: bool = Field(description="題幹、選項或詳解各欄位是否有修正任何 KaTeX/LaTeX 語法錯誤？若無則為 false。")
+    fixed_question_text: str = Field(description="符合嚴格 KaTeX 規範後的題幹文字（所有反斜線寫作 __LTXS__）。若無誤請完整照抄原題幹。")
+    fixed_shared_context: str = Field(default="", description="修正 KaTeX 後的題組共同背景；無則留空。")
+    fixed_options: List[OptionItem] = Field(default=[], description="修正 KaTeX 後的選項列表；若為非選擇題或選項不變則維持 []。")
+    fixed_question_analysis: str = Field(default="", description="修正 KaTeX 後的題意分析；若原已合規請照抄原內容。")
+    fixed_solving_strategy: str = Field(default="", description="修正 KaTeX 後的解題思路；若原已合規請照抄原內容。")
+    fixed_detailed_solution: str = Field(description="修正 KaTeX 後的完整詳解（必須完整保留所有既有圖片語法 ![...](...) 與推導步驟，嚴禁刪減內容）。")
+    fixed_options_analysis: str = Field(default="", description="修正 KaTeX 後的選項剖析文字；若原已合規請照抄原內容。")
+    fixed_concept_review: str = Field(default="", description="修正 KaTeX 後的核心概念複習；若原已合規請照抄原內容。")
+    fixed_traps_and_warnings: str = Field(default="", description="修正 KaTeX 後的易錯陷阱；若原已合規請照抄原內容。")
+    fixed_scoring_rubric: str = Field(default="", description="修正 KaTeX 後的評分標準；若原已合規請照抄原內容。")
+    topic_categories: List[str] = Field(default=[], description="1~3 個跨單元多維標準知識點，每項必須為 '必修/選修_大單元_次單元_具體觀念'。")
+    techniques_used: List[str] = Field(default=[], description="1~3 個標準解題技巧，每項必須以 '必修_' 或 '選修_' 開頭。")
+    search_keywords: List[str] = Field(default=[], description="8~15 個兼顧情境具體物件/意象、同義詞與學科核心方法的檢索關鍵字。")
+    scenario_themes: List[str] = Field(default=[], description="2~5 個生活包裝或跨領域應用場景主題。")
+    visual_elements: List[str] = Field(default=[], description="題目或詳解中包含的幾何圖形、函數曲線、物理裝置或統計圖表特徵，無則 []。")
+    colloquial_aliases: List[str] = Field(default=[], description="2~4 個高中生會用來搜尋本題的白話問法或解題直覺。")
+
+def _make_legacy_audit_key(db_path: str, output_dir: str, q_num: str, q_type: str) -> str:
+    rel_p = os.path.relpath(db_path, output_dir).replace("\\", "/")
+    rel_base = rel_p.replace("_partial_database.json", "").replace("_database.json", "")
+    return f"{rel_base}||{str(q_num).strip()}||{str(q_type).strip()}"
+
+def run_legacy_katex_and_schema_audit(parser: ExamParser, output_dir: str, quota: int = 20):
+    """
+    每次啟動時對舊有題庫抽取 10~30 題尚未套用新版規範的題目：
+    1. 套用嚴格 KaTeX 規則精準檢查與修復（題幹、選項、詳解各欄）
+    2. 補齊 search_keywords / scenario_themes / visual_elements / colloquial_aliases 與多維 topic_categories / techniques_used
+    3. 寫入 schema_audit_ver 與 katex_audit_state.json，確保已處理題目及今後新題絕不重跑！
+    """
+    if not os.path.exists(output_dir):
+        return
+    quota = max(10, min(30, int(quota)))
+
+    state = {"audited_keys": [], "total_audited": 0}
+    if os.path.exists(KATEX_AUDIT_STATE_FILE):
+        try:
+            with open(KATEX_AUDIT_STATE_FILE, "r", encoding="utf-8") as sf:
+                loaded = json.load(sf)
+            if isinstance(loaded, dict):
+                state["audited_keys"] = loaded.get("audited_keys", [])
+                state["total_audited"] = loaded.get("total_audited", len(state["audited_keys"]))
+        except Exception as e:
+            logging.warning(f"⚠️ 讀取 {KATEX_AUDIT_STATE_FILE} 失敗: {e}")
+
+    audited_set = set(state["audited_keys"])
+
+    def _has_suspicious_katex(q_obj: dict) -> bool:
+        fields = [
+            q_obj.get("question_text", ""), q_obj.get("shared_context", ""),
+            q_obj.get("detailed_solution", ""), q_obj.get("question_analysis", ""),
+            q_obj.get("solving_strategy", ""), q_obj.get("options_analysis", "")
+        ]
+        if isinstance(q_obj.get("options"), list):
+            fields.extend(str(o.get("value", "")) for o in q_obj["options"] if isinstance(o, dict))
+        blob = "\n".join(str(x) for x in fields if x)
+        if not blob:
+            return False
+        bad_patterns = [
+            r'\\begin\{(?:align|equation|gather|eqnarray)',
+            r'\\degree\b', r'\\(?:overarc|overparen|mbox|bold)\b', r'\\ce\{',
+            r'\\\[', r'\\\(', r'\$\$.*?\$.*?\$\$',
+        ]
+        if any(re.search(p, blob) for p in bad_patterns):
+            return True
+        if blob.count("{") != blob.count("}"):
+            return True
+        if len(re.findall(r'\\left(?![a-zA-Z])', blob)) != len(re.findall(r'\\right(?![a-zA-Z])', blob)):
+            return True
+        # 檢查是否在 $$ 之間出現單 $ 失衡
+        is_eng = str(q_obj.get("sub_subject", "")).strip() == "英文"
+        if not is_eng and (blob.count("$") % 2 != 0):
+            return True
+        return False
+
+    def _missing_new_schema(q_obj: dict) -> bool:
+        if not q_obj.get("search_keywords") or len(q_obj.get("search_keywords", [])) < 4:
+            return True
+        if not q_obj.get("colloquial_aliases") or not q_obj.get("scenario_themes"):
+            return True
+        if "visual_elements" not in q_obj:
+            return True
+        t_cats = q_obj.get("topic_categories") or []
+        if not t_cats or (len(t_cats) == 1 and "綜合主題" in str(t_cats[0])):
+            return True
+        techs = q_obj.get("techniques_used") or []
+        if not techs or not all(str(t).startswith(("必修_", "選修_")) for t in techs):
+            return True
+        return False
+
+    candidates = []
+    for root, dirs, files in os.walk(output_dir):
+        for f in sorted(files):
+            if not (f.endswith("_database.json") or f.endswith("_partial_database.json")):
+                continue
+            db_fp = os.path.join(root, f)
+            try:
+                with open(db_fp, "r", encoding="utf-8") as jf:
+                    q_list = json.load(jf)
+                if not isinstance(q_list, list):
+                    continue
+                for idx_q, q_obj in enumerate(q_list):
+                    if not isinstance(q_obj, dict):
+                        continue
+                    # 跳過套用新版規則後產生的新題目、以及先前已巡檢完畢的舊題目
+                    if q_obj.get("schema_audit_ver") == LEGACY_SCHEMA_VERSION:
+                        continue
+                    qn = str(q_obj.get("question_number", "")).strip()
+                    qt = str(q_obj.get("question_type", "")).strip()
+                    audit_key = _make_legacy_audit_key(db_fp, output_dir, qn, qt)
+                    if audit_key in audited_set:
+                        continue
+                    if not is_valid_solution(q_obj.get("detailed_solution", "")):
+                        continue
+
+                    suspicious_katex = _has_suspicious_katex(q_obj)
+                    missing_schema = _missing_new_schema(q_obj)
+                    is_stem_q = any(s in str(q_obj.get("sub_subject", "")) for s in ["數", "物", "化", "生", "地"])
+                    if suspicious_katex and missing_schema:
+                        prio = 0
+                    elif suspicious_katex or (missing_schema and is_stem_q):
+                        prio = 1
+                    elif missing_schema:
+                        prio = 2
+                    else:
+                        prio = 3
+                    candidates.append((prio, db_fp, idx_q, qn, qt, audit_key))
+            except Exception:
+                continue
+
+    if not candidates:
+        logging.info("🎉 [舊題 KaTeX 與新架構巡檢] 全庫所有題目皆已完成升級與驗證，本次無待修舊題！")
+        return
+
+    candidates.sort(key=lambda x: x[0])
+    selected = candidates[:quota]
+    logging.info(f"🔧 [舊題 KaTeX 與新架構巡檢] 全庫尚餘 {len(candidates)} 題舊題待巡檢，本輪依優先級抽取 {len(selected)} 題送交 AI 精修...")
+    GLOBAL_METRICS.set_stage(f"🔧 正在執行 {len(selected)} 題舊題 KaTeX 精修與新架構關鍵字補充...")
+
+    file_locks = {}
+    file_locks_guard = threading.Lock()
+    state_lock = threading.Lock()
+
+    def _get_file_lock(fp: str) -> threading.Lock:
+        with file_locks_guard:
+            if fp not in file_locks:
+                file_locks[fp] = threading.Lock()
+            return file_locks[fp]
+
+    def _audit_one_legacy_item(task_tuple):
+        check_global_timeout()
+        _, db_fp, idx_q, qn, qt, audit_key = task_tuple
+        flock = _get_file_lock(db_fp)
+        with flock:
+            with open(db_fp, "r", encoding="utf-8") as jf:
+                q_list = json.load(jf)
+            if idx_q >= len(q_list):
+                return False
+            q_obj = q_list[idx_q]
+            if q_obj.get("schema_audit_ver") == LEGACY_SCHEMA_VERSION:
+                return True
+
+        q_sub = str(q_obj.get("sub_subject", "數學")).strip()
+        allowed_tax = SUBJECT_TAXONOMY.get(q_sub, {"topics": [], "techniques": []})
+        orig_sol = str(q_obj.get("detailed_solution", ""))
+        orig_qtext = str(q_obj.get("question_text", ""))
+        orig_imgs = re.findall(r'!\[[^\]]*\]\([^)]+\)', orig_sol)
+        opts_payload = [
+            {"key": o.get("key", ""), "value": o.get("value", "")}
+            for o in (q_obj.get("options") or []) if isinstance(o, dict)
+        ]
+
+        audit_prompt = f"""
+你是一位兼具「KaTeX 前端排版工程」與「台灣 108 課綱命題架構」專業的資深校訂編輯。
+請對這道**既有的舊資料庫題目**進行兩項精準作業，並嚴格遵守所有規則：
+
+【作業一：KaTeX 嚴格語法校訂（涵蓋題目、選項、共同背景與詳解各欄位）】
+🚨 為了防止 JSON 傳輸遺失反斜線，所有輸出中的 LaTeX 反斜線 `\\` **一律必須替換為 `__LTXS__`**！
+1. 行內公式一律用單組 `$...$`（不可在內部換行），獨立公式用 `$$...$$`（內部不可嵌套 `$`）。全面將 `__LTXS__(...__LTXS__)`、`__LTXS__[...__LTXS__]` 轉為 `$...$` / `$$...$$`。
+2. 禁用 `align`、`align*`、`equation`、`equation*`、`eqnarray`、`split`、`gather`，一律改為 `__LTXS__begin{{aligned}}...__LTXS__end{{aligned}}` 或 `__LTXS__begin{{gathered}}...__LTXS__end{{gathered}}`。
+3. 禁用 `__LTXS__degree`（改 `^__LTXS__circ`）、`__LTXS__overarc`/`__LTXS__overparen`（改 `__LTXS__widehat{{...}}`）、`__LTXS__mbox`（改 `__LTXS__text{{...}}`）、`__LTXS__bold`（改 `__LTXS__mathbf{{...}}`）、`__LTXS__ce{{...}}`（改標準上下標與 `__LTXS__rightarrow` / `__LTXS__rightleftharpoons`）。
+4. 每個 `{{` 必有 `}}`；每個 `__LTXS__left` 必配 `__LTXS__right`（單側請配 `__LTXS__right.` 或 `__LTXS__left.`）；多字元上下標（如 `$2^{{x+1}}$`、`$e^{{-x}}$`、`$Ca^{{2+}}$`、`__LTXS__log_{{2}} 3`）與 `__LTXS__frac{{a}}{{b}}` 必須完整加上大括號。
+5. 中文與全形標點（，。；：（））必須移出 `$...$` 外（或包入 `__LTXS__text{{...}}`）。英文單字與貨幣金額如 `$500` 請保持正常英文與數字，不可誤加 LaTeX 指令。
+6. **【嚴禁刪減原意與圖片】**：必須 100% 保留原有數學推導、選項內容與所有既有圖片連結 `{orig_imgs}`！
+
+【作業二：補齊／升級新版架構欄位（必選）】
+1. **topic_categories**（1~3 個跨單元知識點，第一項為主考點）：每項必須嚴格為 `必修/選修_大單元_次單元_具體觀念`，嚴禁重複科目名，優先重用以下清單：
+   {allowed_tax.get('topics', [])[:120]}
+2. **techniques_used**（1~3 個具體解題技巧）：每項必須以 `必修_` 或 `選修_` 開頭，優先重用以下清單：
+   {allowed_tax.get('techniques', [])[:120]}
+3. **search_keywords**（8~15 個）：兼顧情境具體物件/意象、同義詞與學科核心方法名詞。
+4. **scenario_themes**（2~5 個）：跨領域應用場景或生活包裝主題。
+5. **visual_elements**：題目或詳解中的幾何圖形、函數曲線、物理裝置或統計圖表特徵，無則填 `[]`。
+6. **colloquial_aliases**（2~4 個）：高中生忘記專有名詞時的白話搜尋問法或直覺。
+
+=== 待巡檢舊題資料 ===
+科目：{q_sub} | 題號：{qn} | 題型：{qt} | 答案：{q_obj.get('answer', '')}
+[共同背景 shared_context]：
+{q_obj.get('shared_context', '')}
+
+[題幹 question_text]：
+{orig_qtext}
+
+[選項 options]：
+{json.dumps(opts_payload, ensure_ascii=False)}
+
+[題意分析 question_analysis]：
+{q_obj.get('question_analysis', '')}
+
+[解題思路 solving_strategy]：
+{q_obj.get('solving_strategy', '')}
+
+[完整詳解 detailed_solution]：
+{orig_sol}
+
+[選項剖析 options_analysis]：
+{q_obj.get('options_analysis', '')}
+
+[核心概念複習 concept_review]：
+{q_obj.get('concept_review', '')}
+
+[易錯陷阱 traps_and_warnings]：
+{q_obj.get('traps_and_warnings', '')}
+
+[評分標準 scoring_rubric]：
+{q_obj.get('scoring_rubric', '')}
+
+[目前既有的分類與關鍵字]：
+topic_categories={q_obj.get('topic_categories', [])}, techniques_used={q_obj.get('techniques_used', [])},
+search_keywords={q_obj.get('search_keywords', [])}, scenario_themes={q_obj.get('scenario_themes', [])},
+visual_elements={q_obj.get('visual_elements', [])}, colloquial_aliases={q_obj.get('colloquial_aliases', [])}
+"""
+        is_stem_q = any(s in q_sub for s in ["數", "物", "化", "生", "地"])
+        pref_m = "gemini-4-hydrogen" if is_stem_q else "gemini-3.5-flash"
+        res_upg, err_u = parser.ai_manager.generate_with_retry(
+            contents=[audit_prompt],
+            response_schema=LegacyQuestionUpgrade,
+            temperature=0.0,
+            preferred_model=pref_m,
+            enable_thinking=is_stem_q,
+            thinking_level="MEDIUM" if is_stem_q else "LOW",
+            task_desc=f"[舊題巡檢升級 {q_sub} Q{qn}]"
+        )
+        if not res_upg:
+            return False
+
+        res_upg = s2t_recursive(res_upg)
+        is_eng_q = (q_sub == "英文")
+
+        def _post_clean_katex(val: str) -> str:
+            if not isinstance(val, str) or not val:
+                return val
+            if not is_eng_q:
+                val = sanitize_latex_syntax(val)
+            return val
+
+        with flock:
+            with open(db_fp, "r", encoding="utf-8") as jf:
+                q_list = json.load(jf)
+            if idx_q >= len(q_list):
+                return False
+            cur_q = q_list[idx_q]
+
+            if res_upg.get("katex_modified", True):
+                new_qt = _post_clean_katex(res_upg.get("fixed_question_text", "").strip())
+                if new_qt and len(new_qt) >= max(5, int(len(orig_qtext) * 0.6)):
+                    cur_q["question_text"] = new_qt
+
+                new_sc = _post_clean_katex(res_upg.get("fixed_shared_context", "").strip())
+                if cur_q.get("shared_context") and new_sc and len(new_sc) >= int(len(str(cur_q.get("shared_context", ""))) * 0.6):
+                    cur_q["shared_context"] = new_sc
+
+                new_sol = _post_clean_katex(res_upg.get("fixed_detailed_solution", "").strip())
+                if new_sol and len(new_sol) >= max(15, int(len(orig_sol) * 0.6)):
+                    # 依圖片實體路徑比對，避免因 AI 微調圖說空格導致重複補圖
+                    for img_tag in orig_imgs:
+                        m_u = re.search(r'\(([^)]+)\)', img_tag)
+                        img_url = m_u.group(1) if m_u else img_tag
+                        if img_url not in new_sol:
+                            new_sol += f"\n\n{img_tag}"
+                    cur_q["detailed_solution"] = new_sol
+
+                field_map = [
+                    ("fixed_question_analysis", "question_analysis"),
+                    ("fixed_solving_strategy", "solving_strategy"),
+                    ("fixed_options_analysis", "options_analysis"),
+                    ("fixed_concept_review", "concept_review"),
+                    ("fixed_traps_and_warnings", "traps_and_warnings"),
+                    ("fixed_scoring_rubric", "scoring_rubric"),
+                ]
+                for src_k, dst_k in field_map:
+                    orig_v = str(cur_q.get(dst_k, "") or "")
+                    cand_v = _post_clean_katex(str(res_upg.get(src_k, "") or "").strip())
+                    if cand_v and (not orig_v or len(cand_v) >= int(len(orig_v) * 0.55)):
+                        cur_q[dst_k] = cand_v
+
+                if isinstance(cur_q.get("options"), list) and isinstance(res_upg.get("fixed_options"), list) and res_upg["fixed_options"]:
+                    fix_opt_map = {
+                        str(o.get("key", "")).strip().upper(): _post_clean_katex(str(o.get("value", "")).strip())
+                        for o in res_upg["fixed_options"] if isinstance(o, dict) and o.get("key")
+                    }
+                    for o in cur_q["options"]:
+                        ok = str(o.get("key", "")).strip().upper()
+                        if ok in fix_opt_map and fix_opt_map[ok]:
+                            o["value"] = fix_opt_map[ok]
+
+            # 補齊與正規化新版多維分類、解題技巧與 4 個語意檢索欄位
+            raw_cats = res_upg.get("topic_categories") or []
+            clean_cats = [
+                canonicalize_taxonomy_tag(s2t(str(c).strip()), q_sub)
+                for c in raw_cats if str(c).strip()
+            ]
+            clean_cats = [c for c in dict.fromkeys(clean_cats) if is_strictly_valid_topic(c)]
+            if clean_cats:
+                cur_q["topic_categories"] = clean_cats[:3]
+                cur_q["topic_category"] = clean_cats[0]
+
+            raw_techs = res_upg.get("techniques_used") or []
+            clean_techs = [
+                canonicalize_taxonomy_tag(s2t(str(t).strip()), q_sub)
+                for t in raw_techs if str(t).strip()
+            ]
+            clean_techs = list(dict.fromkeys(t for t in clean_techs if len(t) >= 4))
+            if clean_techs:
+                cur_q["techniques_used"] = clean_techs[:3]
+
+            for idx_field in ["search_keywords", "scenario_themes", "visual_elements", "colloquial_aliases"]:
+                new_vals = res_upg.get(idx_field)
+                if isinstance(new_vals, list):
+                    cleaned_list = list(dict.fromkeys(s2t(str(v).strip()) for v in new_vals if str(v).strip()))
+                    if cleaned_list or idx_field == "visual_elements":
+                        cur_q[idx_field] = cleaned_list
+
+            cur_q["schema_audit_ver"] = LEGACY_SCHEMA_VERSION
+            update_subject_taxonomy(q_sub, cur_q)
+            q_list[idx_q] = cur_q
+            atomic_json_dump(db_fp, q_list)
+
+        with state_lock:
+            if audit_key not in audited_set:
+                audited_set.add(audit_key)
+                state["audited_keys"].append(audit_key)
+                state["total_audited"] = len(state["audited_keys"])
+                atomic_json_dump(KATEX_AUDIT_STATE_FILE, state)
+
+        logging.info(f"✨ [舊題精修完成] {os.path.basename(db_fp)} 題號 {qn} (KaTeX修復={res_upg.get('katex_modified')} | 關鍵字={len(cur_q.get('search_keywords', []))}個)")
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as audit_exec:
+        futs = [audit_exec.submit(_audit_one_legacy_item, t) for t in selected]
+        done_cnt = 0
+        for fut in as_completed(futs):
+            try:
+                if fut.result():
+                    done_cnt += 1
+            except (TimeoutSafetyException, RPDExhaustedException) as exit_err:
+                for f in futs:
+                    f.cancel()
+                raise exit_err
+            except Exception as e:
+                logging.warning(f"舊題巡檢任務異常: {e}")
+
+    logging.info(f"✅ [舊題 KaTeX 與新架構巡檢完成] 本輪成功精修並記錄 {done_cnt}/{len(selected)} 題，下次將自動跳過不重複處理！")
+
 # ==========================================
 # 5. 執行進入點
 # ==========================================
@@ -9816,8 +10368,17 @@ if __name__ == "__main__":
     TARGET_DIRECTORIES = ["ast_exam_papers_only", "gsat_exam_papers_only", "mock_exam_papers_only", "school_exam_papers_only"]
     output_directory = "./exam_database_output"
 
-    # 🚨 優先執行使用者回報的單題重跑手術（重新核對來源PDF、重裁圖片、重跑詳解、重繪圖解）
-    execute_all_pending_tickets(parser, TARGET_DIRECTORIES, output_directory)
+    try:
+        # 🚨 優先執行使用者回報的單題重跑手術（重新核對來源PDF、重裁圖片、重跑詳解、重繪圖解）
+        execute_all_pending_tickets(parser, TARGET_DIRECTORIES, output_directory)
+    except (RPDExhaustedException, TimeoutSafetyException) as exit_exc:
+        logging.critical(f"🛑 [前置工單安全退出] {exit_exc}，保存狀態並綠燈交棒給上傳步驟...")
+        try:
+            GLOBAL_METRICS.save_history(force=True)
+            logging.shutdown()
+        except Exception:
+            pass
+        os._exit(0)
 
     # 🧹 自動洗淨 repair_database.py 標記出的歷史「試錯口吻殘留題」（如題號 E/31/32）
     if os.path.exists("pending_purity_reruns.json"):
@@ -9867,8 +10428,8 @@ if __name__ == "__main__":
                             sol_b, _ = parser.ai_manager.generate_with_retry(
                                 contents=p_contents, response_schema=QuestionSolutionBatch,
                                 temperature=0.2, preferred_model="gemini-4-hydrogen",
-                                enable_thinking=True, thinking_level="HIGH",
-                                task_desc=f"[試錯自癒重寫 Q{t_qn}]"
+                                enable_thinking=True, thinking_level="XHIGH",
+                                task_desc=f"[試錯自癒重寫 Q{t_qn} XHIGH]"
                             )
                         finally:
                             for im in p_imgs:
@@ -9883,6 +10444,7 @@ if __name__ == "__main__":
                                     fmt_o = [f"- **({o.get('key')})** {o.get('explanation')}" for o in new_sol["options_analysis"] if o.get("key") and o.get("explanation")]
                                     new_sol["options_analysis"] = "\n".join(fmt_o) if fmt_o else "本題為非選擇題/選填題，無選項可供分析。"
                                 t_q.update(new_sol)
+                                t_q["schema_audit_ver"] = "v2_katex_kw"
                                 q_list[t_idx] = t_q
                                 atomic_json_dump(db_fp, q_list)
                                 logging.info(f"✨ [歷史純淨度自癒成功] 已乾淨重寫 {os.path.basename(db_fp)} 題號 {t_qn}！")
@@ -9902,6 +10464,22 @@ if __name__ == "__main__":
         except Exception as e:
             logging.warning(f"執行歷史試錯題重寫跳過: {e}")
     
+    # 🔧 每輪自動抽檢 10~30 題舊有題目：嚴格檢查修正 KaTeX 語法 ＋ 補齊關鍵字/多重考點/解題技巧（已標記者不重跑）
+    try:
+        legacy_quota = int(os.environ.get("LEGACY_AUDIT_QUOTA", "20"))
+    except ValueError:
+        legacy_quota = 20
+    try:
+        run_legacy_katex_and_schema_audit(parser, output_directory, quota=legacy_quota)
+    except (RPDExhaustedException, TimeoutSafetyException) as exit_exc:
+        logging.critical(f"🛑 [舊題巡檢安全退出] {exit_exc}，已保存已完成題數並綠燈交棒給上傳步驟...")
+        try:
+            GLOBAL_METRICS.save_history(force=True)
+            logging.shutdown()
+        except Exception:
+            pass
+        os._exit(0)
+
     # =========================================================================
     # 🚀 優先插隊：執行管理員新上傳的試卷排隊任務清單 (Priority Upload Tasks)
     # =========================================================================
@@ -10132,6 +10710,9 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(max_workers=max_exam_workers) as exam_executor:
         futures = []
         for idx, task in enumerate(exam_tasks, 1):
+            if is_soft_stop_reached():
+                logging.warning("⏳ [軟著陸保護] 已達 3 小時 55 分收尾線，停止開新考卷，安全交棒給上傳與接力步驟！")
+                break
             logging.info(f"======== 準備提交考卷任務 {idx}/{len(exam_tasks)} ========")
             futures.append(exam_executor.submit(
                 parser.process_exam_paper,

@@ -309,6 +309,7 @@ jobs:
             --retries 8 --low-level-retries 15 --retries-sleep 15s \
             --config rclone.conf -v || true
           cp -f ./gdrive_workspace/errata_cache.json ./errata_cache.json 2>/dev/null || true
+          cp -f ./gdrive_workspace/katex_audit_state.json ./katex_audit_state.json 2>/dev/null || true
           
           # 4. 精準還原知識庫與狀態記憶庫
           cp -f ./gdrive_workspace/subject.json ./subject.json 2>/dev/null || true
@@ -365,6 +366,7 @@ jobs:
           GEMINI_PROXY_URL: ${{ secrets.GEMINI_PROXY_URL }}
           REFRESH_DIAGRAMS: ${{ github.event.inputs.refresh_diagrams == 'true' && 'true' || 'false' }}
           PROCESS_REPORTED_TICKETS_ONLY: ${{ github.event.inputs.process_reported_tickets_only == 'true' && 'true' || 'false' }}
+          LEGACY_AUDIT_QUOTA: "20"
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
           OPENBLAS_NUM_THREADS: "2"
@@ -409,6 +411,7 @@ jobs:
             --include "telemetry_history.json" \
             --include "scheduler_state.json" \
             --include "errata_cache.json" \
+            --include "katex_audit_state.json" \
             --max-depth 1 \
             $RCLONE_SAFE -v || true
 
