@@ -39,7 +39,7 @@ def handle_system_shutdown(signum, frame):
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 GLOBAL_START_TIME = time.time()
-MAX_EXECUTION_TIME_SECONDS = 4.4 * 3600  # 5 小時安全時間上限，保證在 6h GHA 砍掉前優雅退出
+MAX_EXECUTION_TIME_SECONDS = 4.0 * 3600  # 5 小時安全時間上限，保證在 6h GHA 砍掉前優雅退出
 
 import gc
 
@@ -5287,7 +5287,7 @@ class ExamParser:
             rect = rect.intersect(page.rect)
             if rect.width < 10 or rect.height < 10: continue
 
-            img_filename = f"{prefix}_{i}_{int(time.time()*1000)}.png"
+            img_filename = f"{prefix}_{i}.png"
             img_filepath = os.path.join(img_dir, img_filename).replace("\\", "/")
             
             try:
@@ -6338,7 +6338,8 @@ class ExamParser:
                     q_image_paths = all_rendered_pages
                     a_image_paths = []
             else:
-                q_image_paths = self.pdf_to_images(q_pdf, "q_full", img_dir, dpi=300) 
+                # 若前面已渲染過 all_rendered_pages (page_page_XX.png)，直接沿用，不再重複生成一份一模一樣的 q_full_page 大圖
+                q_image_paths = all_rendered_pages if ('all_rendered_pages' in locals() and all_rendered_pages) else self.pdf_to_images(q_pdf, "q_full", img_dir, dpi=300)
                 a_image_paths = self.pdf_to_images(a_pdf, "a_full", img_dir, dpi=300)
                 ans_text, ans_page_indices = self.extract_clean_answers(a_pdf, target_subject=subject, target_year=year)
                 
@@ -8893,8 +8894,8 @@ class ExamParser:
                 
                 if not futures: break
                 
-                # 等待任意一個 Batch 完成
-                done, futures = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
+                # 每 15 秒喚醒一次檢查全域時間上限，防止某條執行緒卡在長請求導致超過 4 小時仍未退出
+                done, futures = concurrent.futures.wait(futures, timeout=15.0, return_when=concurrent.futures.FIRST_COMPLETED)
                 
                 rpd_hit = False
                 for fut in done:
