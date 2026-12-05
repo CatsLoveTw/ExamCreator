@@ -357,7 +357,7 @@ jobs:
 
       - name: Run parser script
         if: ${{ github.event.inputs.repair_only != 'true' && github.event.inputs.test_mineru_only != 'true' }}
-        timeout-minutes: 290
+        timeout-minutes: 255
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -428,47 +428,72 @@ jobs:
           echo "🎉 [第一階段完成] JSON 資料庫已安全存入雲端！"
 
           # =========================================================
-          # === 第二階段：🚀 雙軌分離高速打包 (256M 大分塊防 429 阻斷) ===
+          # === 第二階段：🚀 雙軌分離極速打包 (PNG/JPG 已壓縮，改用 -0 免壓縮秒打 + 排除 auto/) ===
           # =========================================================
+          MAIN_ZIP_OK=0
+          MOCK_ZIP_OK=0
+
           sleep 3
           echo "📦 [第二階段 A] 正在打包大考與段考圖片包 exam_images.zip..."
           rm -f exam_images.zip
-          find exam_database_output -type f \( -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" \) ! -path "*/模擬考/*" 2>/dev/null | zip -q -1 exam_images.zip -@ || true
+          find exam_database_output -type f \( -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" \) ! -path "*/模擬考/*" ! -path "*/auto/*" 2>/dev/null | zip -q -0 exam_images.zip -@ || true
 
           if [ -f "exam_images.zip" ]; then
             echo "⚡ 正在將大考圖片包推送至主帳號 (gdrive:exam_images.zip)..."
-            rclone copyto ./exam_images.zip gdrive:exam_images.zip $RCLONE_ZIP_SAFE -v || \
+            if rclone copyto ./exam_images.zip gdrive:exam_images.zip $RCLONE_ZIP_SAFE -v; then
+              MAIN_ZIP_OK=1
+            else
               echo "⚠️ exam_images.zip 暫遇 Google 429 防火牆限流，將改由第三階段散裝增量同步保底！"
+            fi
           fi
 
           sleep 3
           echo "📦 [第二階段 B] 正在打包模考專用圖片包 mock_exam_images.zip..."
           rm -f mock_exam_images.zip
-          find exam_database_output/模擬考 -type f \( -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" \) 2>/dev/null | zip -q -1 mock_exam_images.zip -@ || true
+          find exam_database_output/模擬考 -type f \( -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" \) ! -path "*/auto/*" 2>/dev/null | zip -q -0 mock_exam_images.zip -@ || true
 
           if [ -f "mock_exam_images.zip" ]; then
             echo "⚡ 正在將模考圖片包推送至專用帳號 (${MOCK_REMOTE}:mock_exam_images.zip)..."
-            rclone copyto ./mock_exam_images.zip ${MOCK_REMOTE}:mock_exam_images.zip $RCLONE_ZIP_SAFE -v || \
+            if rclone copyto ./mock_exam_images.zip ${MOCK_REMOTE}:mock_exam_images.zip $RCLONE_ZIP_SAFE -v; then
+              MOCK_ZIP_OK=1
+            else
               echo "⚠️ mock_exam_images.zip 暫遇 Google 429 防火牆限流，將改由第三階段散裝增量同步保底！"
+            fi
           fi
           echo "🎉 [第二階段完成] 圖片雙軌分流打包備份完畢！"
 
           # =========================================================
-          # === 第三階段：散裝圖片分流同步 (保底增量備份) ===
+          # === 第三階段：散裝圖片智慧增量同步（Zip 已成功時只傳近 8h 新圖，加設熔斷上限） ===
           # =========================================================
           sleep 2
-          echo "🖼️ [第三階段] 散裝圖片雙軌增量同步（排除內部標記與中介檔以防 Drive 429）..."
-          rclone copy ./exam_database_output gdrive:exam_database_output \
+          MAIN_EXTRA_ARGS=""
+          MAIN_TIMEOUT="15m"
+          if [ "$MAIN_ZIP_OK" = "1" ]; then
+            MAIN_EXTRA_ARGS="--max-age 8h"
+            MAIN_TIMEOUT="8m"
+          fi
+          echo "🖼️ [第三階段 A] 散裝圖片增量同步 (${MAIN_EXTRA_ARGS:-全量保底}, 上限 ${MAIN_TIMEOUT})..."
+          timeout ${MAIN_TIMEOUT} rclone copy ./exam_database_output gdrive:exam_database_output \
             --exclude "模擬考/**" \
+            --exclude "**/auto/**" \
             --exclude "*.done" --exclude "*.failed" --exclude "*.tmp" --exclude "*.bak" \
             --exclude "mineru_output.md" \
+            ${MAIN_EXTRA_ARGS} \
             --drive-chunk-size 128M \
             $RCLONE_SAFE -v || true
 
           if [ -d "./exam_database_output/模擬考" ]; then
-            echo "🖼️ 使用模考專用帳號身分 (${MOCK_REMOTE}) 同步模擬考所有圖片..."
-            rclone copy ./exam_database_output/模擬考 ${MOCK_REMOTE}:exam_database_output/模擬考 \
+            MOCK_EXTRA_ARGS=""
+            MOCK_TIMEOUT="15m"
+            if [ "$MOCK_ZIP_OK" = "1" ]; then
+              MOCK_EXTRA_ARGS="--max-age 8h"
+              MOCK_TIMEOUT="8m"
+            fi
+            echo "🖼️ [第三階段 B] 使用 (${MOCK_REMOTE}) 同步模擬考圖片 (${MOCK_EXTRA_ARGS:-全量保底}, 上限 ${MOCK_TIMEOUT})..."
+            timeout ${MOCK_TIMEOUT} rclone copy ./exam_database_output/模擬考 ${MOCK_REMOTE}:exam_database_output/模擬考 \
               --include "*.png" --include "*.jpg" --include "*.jpeg" --include "*.webp" \
+              --exclude "**/auto/**" \
+              ${MOCK_EXTRA_ARGS} \
               --drive-chunk-size 128M \
               $RCLONE_SAFE -v || true
           fi
