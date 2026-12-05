@@ -109,22 +109,20 @@ STANDARD_MAX_QUESTIONS = {
 
 PURGED_BASENAMES_FILE = "purged_filenames.txt"
 
-def register_cloud_purge(local_path: str):
-    """登記待銷毀之雲端暫存檔路徑（雙軌登記：階層路徑 + 扁平根目錄路徑，確保彻底抹除）"""
+def register_cloud_purge(local_path: str, exact_only: bool = False):
+    """登記待銷毀之雲端路徑；通用檔名（如 page_page_01.png / auto）設 exact_only=True 以防跨卷誤刪"""
     try:
         base_name = os.path.basename(local_path)
         rel_path = os.path.relpath(local_path, DATABASE_DIR).replace("\\", "/")
-        
-        targets = [
-            f"gdrive:exam_database_output/{rel_path}",
-            f"gdrive:exam_database_output/{base_name}"
-        ]
+
         with open(PURGE_FILE, "a", encoding="utf-8") as f:
-            for t in targets:
-                f.write(f"{t}\n")
-                
-        with open(PURGED_BASENAMES_FILE, "a", encoding="utf-8") as bf:
-            bf.write(f"{base_name}\n")
+            f.write(f"gdrive:exam_database_output/{rel_path}\n")
+            if not exact_only:
+                f.write(f"gdrive:exam_database_output/{base_name}\n")
+
+        if not exact_only:
+            with open(PURGED_BASENAMES_FILE, "a", encoding="utf-8") as bf:
+                bf.write(f"{base_name}\n")
     except Exception:
         pass
         
@@ -1996,9 +1994,160 @@ def run_database_repair_suite():
         total_merged_papers += 1
         print(f"📦 [{meta['spec_name']}] (整合了 {len(file_list)} 個來源檔) -> {status_str}")
 
+    # 3. 執行全庫重複與無引用孤兒圖片清理（同步登記雲端抹除）
+    deleted_imgs, deleted_dirs = cleanup_duplicate_and_orphan_images()
     print("=" * 75)
-    print(f"🎉 處理完畢！共智慧合併 {total_merged_papers} 份大考題庫，斬除 {total_ghosts_purged} 筆多餘幽靈題。")
+    print(
+        f"🎉 處理完畢！共智慧合併 {total_merged_papers} 份大考題庫，斬除 {total_ghosts_purged} 筆多餘幽靈題，"
+        f"清理 {deleted_imgs} 張重複／孤兒圖片與 {deleted_dirs} 個冗餘目錄。"
+    )
     print("=" * 75)
+
+def cleanup_duplicate_and_orphan_images() -> Tuple[int, int]:
+    """
+    以全庫所有 JSON 為引用真理源，安全清理本機重複圖片／殭屍圖片夾，並登記至雲端抹除清單：
+    1. MinerU 產生的未引用 auto/ 子目錄
+    2. 模擬考已淘汰之 _理組_/_文組_/_高三_/_高二_ 殭屍圖片目錄
+    3. 未被 JSON 引用的時間戳記重複裁切圖（如 Q32_1_0_1795...png）
+    4. 同頁雙份 300 DPI 大圖（page_page_XX vs q_full_page_XX）中未被 JSON 引用的那一份
+    """
+    import shutil
+
+    if not os.path.exists(DATABASE_DIR):
+        return 0, 0
+
+    referenced_rel_paths: Set[str] = set()
+    referenced_pairs: Set[Tuple[str, str]] = set()
+    active_spec_names: Set[str] = set()
+
+    def collect_refs_from_obj(obj, base_dir: str):
+        if isinstance(obj, list):
+            for it in obj:
+                collect_refs_from_obj(it, base_dir)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                collect_refs_from_obj(v, base_dir)
+        elif isinstance(obj, str):
+            # 1. Markdown 內嵌圖片 ![...](images/...)
+            for m_img in re.findall(r'!\[[^\]]*\]\(([^)]+\.(?:png|jpg|jpeg|webp))\)', obj, flags=re.IGNORECASE):
+                clean_p = m_img.replace("\\", "/").lstrip("./")
+                parts = clean_p.split("/")
+                if "images" in parts:
+                    idx = parts.index("images")
+                    if idx + 2 < len(parts):
+                        referenced_pairs.add((parts[idx + 1], parts[-1]))
+                resolved = os.path.normpath(os.path.join(base_dir, clean_p))
+                if resolved.startswith(os.path.normpath(DATABASE_DIR)):
+                    referenced_rel_paths.add(os.path.relpath(resolved, DATABASE_DIR).replace("\\", "/"))
+            # 2. 直接路徑字串
+            if obj.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                clean_p = obj.replace("\\", "/")
+                parts = clean_p.split("/")
+                if "images" in parts:
+                    idx = parts.index("images")
+                    if idx + 2 < len(parts):
+                        referenced_pairs.add((parts[idx + 1], parts[-1]))
+                if clean_p.startswith("exam_database_output/"):
+                    referenced_rel_paths.add(clean_p[len("exam_database_output/"):])
+
+    for root, dirs, files in os.walk(DATABASE_DIR):
+        for f in files:
+            if not f.endswith(".json"):
+                continue
+            for suf in ["_database.json", "_partial_database.json", "_raw_extracted.json", "_stage1_cache.json"]:
+                if f.endswith(suf):
+                    active_spec_names.add(f[:-len(suf)])
+            fp = os.path.join(root, f)
+            try:
+                with open(fp, "r", encoding="utf-8") as jf:
+                    collect_refs_from_obj(json.load(jf), root)
+            except Exception:
+                pass
+
+    deleted_imgs = 0
+    deleted_dirs = 0
+
+    for root, dirs, files in os.walk(DATABASE_DIR):
+        if os.path.basename(root) != "images":
+            continue
+        for spec_name in list(dirs):
+            spec_dir = os.path.join(root, spec_name)
+            if not os.path.isdir(spec_dir):
+                continue
+
+            # 1. 清除 MinerU 殘留 auto/ 目錄（整批刪除，1 次雲端指令即可清掉數十張 jpg）
+            for sub_r, sub_ds, _ in os.walk(spec_dir):
+                if "auto" in sub_ds:
+                    auto_dir = os.path.join(sub_r, "auto")
+                    has_ref = any(
+                        os.path.relpath(os.path.join(ar, af), DATABASE_DIR).replace("\\", "/") in referenced_rel_paths
+                        for ar, _, afs in os.walk(auto_dir) for af in afs
+                    )
+                    if not has_ref:
+                        shutil.rmtree(auto_dir, ignore_errors=True)
+                        register_cloud_purge(auto_dir, exact_only=True)
+                        deleted_dirs += 1
+                        sub_ds.remove("auto")
+
+            # 2. 清除模擬考舊版 _理組_/_文組_/_高三_/_高二_ 殭屍圖片目錄（確認無對應 JSON 與無引用）
+            is_mock_dir = "模擬考" in spec_dir
+            if is_mock_dir and any(bad in spec_name for bad in ["_理組_", "_文組_", "_高三_", "_高二_"]):
+                if spec_name not in active_spec_names:
+                    has_any_ref = any(sn == spec_name for (sn, _) in referenced_pairs)
+                    if not has_any_ref:
+                        shutil.rmtree(spec_dir, ignore_errors=True)
+                        register_cloud_purge(spec_dir, exact_only=True)
+                        deleted_dirs += 1
+                        continue
+
+            # 以下針對已存在對應 JSON 的試卷圖片目錄進行精細去重
+            if spec_name not in active_spec_names:
+                continue
+
+            try:
+                all_files = os.listdir(spec_dir)
+            except Exception:
+                continue
+            file_set = set(all_files)
+
+            for fname in all_files:
+                fpath = os.path.join(spec_dir, fname)
+                if not os.path.isfile(fpath) or not fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    continue
+
+                rel_p = os.path.relpath(fpath, DATABASE_DIR).replace("\\", "/")
+                is_ref = (rel_p in referenced_rel_paths) or ((spec_name, fname) in referenced_pairs)
+                if is_ref:
+                    continue
+
+                # 3. 未被任何 JSON 引用的時間戳記重複裁切圖（如 Q32_1_0_1795640581744.png）
+                if re.match(r'^(?:Q|Sol_Q|Rubric_).+_\d{10,15}\.(?:png|jpg|jpeg|webp)$', fname, re.IGNORECASE):
+                    try:
+                        os.remove(fpath)
+                        register_cloud_purge(fpath, exact_only=False)
+                        deleted_imgs += 1
+                    except Exception:
+                        pass
+                    continue
+
+                # 4. 同時存在 page_page_XX 與 q_full_page_XX 時，刪除未被引用的那一份
+                m_dup_page = re.match(r'^(page_page_|q_full_page_)(\d+\.(?:png|jpg|jpeg|webp))$', fname, re.IGNORECASE)
+                if m_dup_page:
+                    other_prefix = "q_full_page_" if m_dup_page.group(1).lower() == "page_page_" else "page_page_"
+                    other_name = other_prefix + m_dup_page.group(2)
+                    other_rel = os.path.relpath(os.path.join(spec_dir, other_name), DATABASE_DIR).replace("\\", "/")
+                    other_is_ref = (other_rel in referenced_rel_paths) or ((spec_name, other_name) in referenced_pairs)
+                    if other_name in file_set and other_is_ref:
+                        try:
+                            os.remove(fpath)
+                            register_cloud_purge(fpath, exact_only=True)
+                            deleted_imgs += 1
+                        except Exception:
+                            pass
+
+    if deleted_imgs or deleted_dirs:
+        logging.info(f"🧹 [圖片瘦身完成] 本機已清除 {deleted_imgs} 張冗餘圖片、{deleted_dirs} 個冗餘目錄，並已排入雲端抹除清單！")
+    return deleted_imgs, deleted_dirs
 
 def manual_purge_by_keyword(keyword: str):
     """手動透過指令列或關鍵字，強制銷毀所有符合的題庫檔案與圖片目錄"""
@@ -2049,14 +2198,29 @@ def cloud_purge_from_rclone_conf(rclone_conf_path: str = "rclone.conf"):
         logging.warning("⚠️ 找不到 rclone.conf，跳過雲端精準清理。")
         return
 
-    target_names = set()
-    for list_file in [PURGE_FILE, PURGED_BASENAMES_FILE]:
-        if os.path.exists(list_file):
-            with open(list_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    bn = os.path.basename(line.strip())
-                    if bn:
-                        target_names.add(bn)
+    exact_rel_paths = set()
+    basename_targets = set()
+    if os.path.exists(PURGE_FILE):
+        with open(PURGE_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                raw_l = line.strip()
+                if not raw_l:
+                    continue
+                for prefix in ["gdrive:exam_database_output/", "gdrive_mock:exam_database_output/"]:
+                    if raw_l.startswith(prefix):
+                        raw_l = raw_l[len(prefix):]
+                raw_l = raw_l.strip("/")
+                if raw_l:
+                    exact_rel_paths.add(raw_l)
+
+    if os.path.exists(PURGED_BASENAMES_FILE):
+        with open(PURGED_BASENAMES_FILE, "r", encoding="utf-8") as bf:
+            for line in bf:
+                bn = os.path.basename(line.strip())
+                if bn:
+                    basename_targets.add(bn)
+
+    target_names = {os.path.basename(p) for p in exact_rel_paths if os.path.basename(p)} | basename_targets
 
     if not target_names:
         logging.info("✅ 無待清理之雲端舊檔。")
@@ -2219,9 +2383,14 @@ def cloud_purge_from_rclone_conf(rclone_conf_path: str = "rclone.conf"):
         if not rel_path:
             continue
 
-        # 🛡️ 防誤刪保護：若本機磁碟在該精確路徑已有正常實體檔案，絕對不可刪除！
+        is_exact_match = (rel_path in exact_rel_paths) or any(rel_path.startswith(ep + "/") for ep in exact_rel_paths)
+        is_base_match = (fname in basename_targets)
+        if not is_exact_match and not is_base_match:
+            continue
+
+        # 🛡️ 防誤刪保護：若本機磁碟在該精確路徑已有正常實體檔案/目錄，絕對不可刪除！
         local_exact = os.path.join(DATABASE_DIR, rel_path)
-        if os.path.exists(local_exact) and os.path.getsize(local_exact) > 0:
+        if os.path.exists(local_exact) and (os.path.isdir(local_exact) or os.path.getsize(local_exact) > 0):
             logging.info(f"🛡️ [跳過保護] 本機目前存在新版 {rel_path}，保留雲端檔案。")
             continue
 
